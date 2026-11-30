@@ -1,5 +1,6 @@
 (define-module (weft isolated)
   #:use-module (weft daemon)
+  #:use-module (weft transport)
   #:use-module (weft jobs)
   #:use-module (weft state)
   #:use-module (weft connectors)
@@ -25,11 +26,17 @@
                   "--unshare-all" "--die-with-parent" "--new-session"
                   "--ro-bind" "/gnu/store" "/gnu/store"
                   "--ro-bind" source "/weft"
+                  "--ro-bind" (canonicalize-path (transport-program)) "/weft-transport"
                   "--bind" directory "/run/weft"
                   "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp"
                   "--chdir" "/tmp" "--clearenv"
                   "--setenv" "GUILE_LOAD_PATH"
                   (string-join (cons "/weft" (store-paths %load-path)) ":")
+                  "--setenv" "WEFT_TRANSPORT" "/weft-transport"
+                  ;; Source builds can refer to profile libraries outside the sandbox.
+                  "--setenv" "LD_LIBRARY_PATH"
+                  (string-join (store-paths
+                                (string-split (or (getenv "LIBRARY_PATH") "") #\:)) ":")
                   "--setenv" "GUILE_LOAD_COMPILED_PATH"
                   (string-join (store-paths %load-compiled-path) ":")
                   guile "--no-auto-compile" "-c"

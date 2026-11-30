@@ -329,6 +329,8 @@
       (when (file-exists? path) (delete-file path))
       (when (file-exists? (string-append path ".lock"))
         (delete-file (string-append path ".lock")))
+      (when (file-exists? (string-append path ".agents.lock"))
+        (delete-file (string-append path ".agents.lock")))
       (rmdir directory))))
 (test-end "weft")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

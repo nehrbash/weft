@@ -88,12 +88,32 @@ other cannot ping-pong. Pending pushes do not survive restart.
 ## Run
 
 ```sh
+guix shell -m manifest.scm -- make build
 guix shell -m manifest.scm -- bin/weft daemon
 # In other terminals, or configured as the MCP server command:
 guix shell -m manifest.scm -- bin/weft connect
 guix shell -m manifest.scm -- bin/weft eval '(workspace-state)'
 guix shell -m manifest.scm -- make check
 ```
+
+Guile owns the live evaluator, tools, hooks, workspace state and agent policy.
+The `weft-transport` Rust executable owns Unix sockets, SSH streams, MCP/ACP
+stdio framing and provider I/O. Requests cross private JSON pipes; definitions
+are looked up in Guile on each call. Redefining a tool requires no transport
+restart.
+
+Source builds use `target/debug/weft-transport` or `target/release/weft-transport`.
+Installed packages must include the binary on `PATH`, or set `WEFT_TRANSPORT`
+to its absolute path. Cargo dependencies are pinned in `Cargo.lock`. The
+isolated workspace mounts the helper read-only alongside its Guile runtime.
+
+Transport queues and frames are bounded. A disconnected queued request is
+discarded before forwarding starts; once forwarding begins, a timeout can leave
+its outcome uncertain. Requests are never automatically retried. An unexpected
+service-helper exit shuts down its Guile service. Normal shutdown terminates
+and reaps owned subprocess groups. Abrupt helper death kills its direct child;
+descendant processes are not fully contained against `SIGKILL` without an OS
+containment mechanism such as cgroups.
 
 The default socket is `$XDG_RUNTIME_DIR/weft/workspace.sock`, falling back to
 `/tmp/weft-UID/workspace.sock`. `daemon`, `connect` and `eval` accept an explicit
@@ -279,6 +299,80 @@ advice resolve named procedures at invocation. Around advice receives a
 zero-argument continuation followed by the original arguments. Targets include
 `workspace-evaluate`, `workspace-tick`, and names invoked through `command-invoke`
 or event dispatch. Save advised procedures explicitly for restart recovery.
+
+## Hosted ACP sessions over SSH
+
+The trusted daemon owns a separate private agent socket alongside its workspace
+socket. Provider processes belong to that daemon, not to an attached editor.
+With `WEFT_STATE_FILE` set, the broker saves profiles, owning-host identity,
+conversation IDs and accepted operations beside that state file. It restores
+provider conversations lazily on attachment; it never replays interrupted prompts.
+
+Register a profile **on the machine that will run the agent**:
+
+```sh
+weft agent profile dotfiles /home/me/src/dotfiles -- codex-acp
+# Or use claude-agent-acp as the executable.
+weft agent profiles
+weft agent list
+```
+
+The profile fixes command arguments, working directory and optional MCP servers
+on that host. A laptop cannot redirect execution through its ACP `cwd` or install
+its local MCP servers remotely. Profiles are immutable; use a new name to change
+their execution context. Provider authentication and permission settings remain
+in force. Client-side filesystem and terminal capabilities are disabled, and
+unsupported reverse requests fail instead of executing on the laptop.
+
+On Dell, configure its local daemon to reach Redfish:
+
+```sh
+weft agent peer redfish redfish
+weft agent profiles redfish
+weft agent list redfish
+```
+
+Both hosts need this Weft version. SSH runs the fixed remote command
+`$HOME/.guix-home/profile/bin/weft agent-bridge`, using account authentication and
+strict host-key verification. Establish the SSH host trust beforehand. The bridge
+accepts session data operations, not Scheme evaluation or peer configuration.
+The local daemon pins the remote broker's owner identity; replacing its state is
+an explicit identity change. There is no workspace replication or public listener.
+
+Load `elisp/weft-agent.el` alongside `weft.el` in Emacs:
+
+```elisp
+(require 'weft-agent)
+(setq weft-agent-targets '("redfish/dotfiles"))
+(weft-agent-mode 1)
+```
+
+`M-x weft-agent-connect` selects a saved conversation or creates a new one.
+Remote file links use TRAMP; `weft-agent-peer-hosts` maps peer names to different
+SSH aliases when needed. Open the same conversation from Redfish using the local
+profile name. The Emacs integration opts into observer support and acknowledges
+each accepted `session/push` before the bridge releases foreign turn content.
+Plain ACP clients may use `weft acp PROFILE`, with a single attached view.
+
+One client controls a turn and its permission requests. Concurrent prompts are
+rejected. New views attach while idle; existing observers receive later turns.
+Disconnecting an editor leaves the provider running. An unanswered permission is
+cancelled when its controlling attachment disconnects or its lease expires.
+`M-x weft-agent-reconnect` reloads the saved conversation without repeating a
+prompt. Lost acknowledgements are reported as uncertain, never blindly retried.
+History-retention gaps require an idle reload; they are not displayed as complete
+history. Empty conversations may not yet be saved by the provider and can fail
+to resume; their references remain available rather than becoming new sessions.
+
+`weft-agent-mode` saves hosted tab references, names, groups and order to
+`$XDG_STATE_HOME/weft/emacs-agents.json`. Failed restores retain their references.
+Existing direct agent-shell sessions are not adopted: finish their active turn,
+close the direct connection, then explicitly import their provider ID with
+`weft agent import PROFILE PROVIDER_SESSION_ID` and select the returned session.
+
+`WEFT_AGENT_SOCKET` selects an isolated agent endpoint for testing.
+`make check` includes broker and transport tests; `make check-agent-emacs` runs
+the tab/observer ERT tests through an existing Emacs daemon.
 
 ## Isolated workspace and owner console
 

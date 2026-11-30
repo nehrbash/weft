@@ -60,6 +60,19 @@
 (test-error "malformed launcher child reaped" #t (waitpid failed-pid WNOHANG))
 (test-equal "malformed launcher never publishes" '() (job-list manager))
 
+(define real-select select)
+(define async-wakeup? #t)
+(with-binding 'select
+  (lambda args
+    (if async-wakeup?
+      (begin (set! async-wakeup? #f) '(() () ()))
+      (apply real-select args)))
+  (lambda ()
+    (let ((id (start "printf" "ready-after-async")))
+      (test-equal "async wakeup does not abort launcher readiness" "ready-after-async"
+        (field (job-wait manager id 2) 'stdout))
+      (job-forget manager id))))
+
 (with-binding 'primitive-fork
   (lambda () (error "Unsafe fork must not run"))
   (lambda ()

@@ -1,6 +1,29 @@
 #!/usr/bin/env -S guile --no-auto-compile -s
 !#
+(define transported? (equal? "1" (getenv "WEFT_TRANSPORT_STDIO")))
+(unsetenv "WEFT_TRANSPORT_STDIO")
 (add-to-load-path (string-append (dirname (dirname (current-filename)))
                                  "/modules"))
-(use-modules (weft cli))
-(exit (main (cdr (command-line))))
+(use-modules (weft cli) (weft transport) (ice-9 match))
+(define arguments (cdr (command-line)))
+(define framed?
+  (match arguments
+    (() #t)
+    (((or "standalone" "connect" "connect-workspace" "connect-room"
+          "acp" "agent-bridge") . _) #t)
+    (("agent" "request" . _) #t)
+    (_ #f)))
+(unless (or transported? (not framed?))
+  (apply execl (transport-program) "weft-transport" "stdio" "--"
+         (readlink "/proc/self/exe") "--no-auto-compile" "-s"
+         (canonicalize-path (current-filename)) arguments))
+(exit
+ (if transported?
+     (catch 'weft-transport-shutdown
+       (lambda ()
+         (let ((shutdown (lambda (_) (throw 'weft-transport-shutdown))))
+           (sigaction SIGTERM shutdown)
+           (sigaction SIGINT shutdown))
+         (main arguments))
+       (lambda _ 0))
+     (main arguments)))

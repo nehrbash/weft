@@ -1,0 +1,57 @@
+(use-modules (ice-9 rdelim) (json) (srfi srfi-64))
+
+(test-begin "stdio-transport")
+(define runner (test-runner-current))
+(define input (pipe))
+(define output (pipe))
+(for-each (lambda (port) (fcntl port F_SETFD FD_CLOEXEC))
+          (list (car input) (cdr input) (car output) (cdr output)))
+(define pid
+  (spawn (canonicalize-path "bin/weft") (list "weft")
+         #:input (car input) #:output (cdr output) #:error (current-error-port)))
+(close-port (car input))
+(close-port (cdr output))
+(define reaped? #f)
+(define (request message)
+  (display message (cdr input))
+  (newline (cdr input))
+  (force-output (cdr input))
+  (json-string->scm (read-line (car output))))
+(define (rpc id method params)
+  (request (scm->json-string `((jsonrpc . "2.0") (id . ,id)
+                               (method . ,method) (params . ,params)))))
+(dynamic-wind
+  (lambda () #t)
+  (lambda ()
+    (test-equal "malformed JSON reaches MCP parser" -32700
+      (assoc-ref (assoc-ref (request "invalid JSON") "error") "code"))
+    (test-equal "wrapper preserves MCP handshake" 1
+      (assoc-ref (rpc 1 "initialize" '()) "id"))
+    (let* ((reply (rpc 2 "tools/call"
+                      '((name . "evaluate")
+                        (arguments (format . "record")
+                          (code . "(list (assq-ref (job-start '(\"sleep\" \"60\")) 'pid) (getenv \"WEFT_TRANSPORT_STDIO\"))")))))
+           (record (call-with-input-string
+                     (assoc-ref (vector-ref (assoc-ref (assoc-ref reply "result") "content") 0) "text") read))
+           (value (call-with-input-string (assq-ref record 'value) read))
+           (job (car value)))
+      (test-assert "managed job starts" (integer? job))
+      (test-equal "wrapper marker does not leak to runtime" #f (cadr value))
+      (kill pid SIGTERM)
+      (let loop ((remaining 500))
+        (let ((status (waitpid pid WNOHANG)))
+          (cond ((positive? (car status)) (set! reaped? #t))
+                ((zero? remaining) (error "stdio supervisor did not terminate"))
+                (else (usleep 20000) (loop (- remaining 1))))))
+      (test-assert "SIGTERM reaps job in a separate process group"
+        (catch 'system-error
+          (lambda () (kill job 0) #f)
+          (lambda args (= ESRCH (system-error-errno args)))))))
+  (lambda ()
+    (unless reaped?
+      (false-if-exception (kill pid SIGTERM))
+      (false-if-exception (waitpid pid)))
+    (close-port (cdr input))
+    (close-port (car output))))
+(test-end "stdio-transport")
+(exit (if (zero? (test-runner-fail-count runner)) 0 1))

@@ -1,0 +1,13 @@
+[package]
+name = "weft-transport"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "weft-transport"
+path = "rust/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

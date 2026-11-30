@@ -3,6 +3,7 @@
   #:use-module (weft daemon)
   #:use-module (weft isolated)
   #:use-module (weft sessions)
+  #:use-module (weft acp-transport)
   #:use-module (ice-9 rdelim)
   #:use-module (ice-9 binary-ports)
   #:use-module (rnrs bytevectors)
@@ -226,6 +227,9 @@
       (newline)
       (if (eq? 'ok (assq-ref result 'status)) 0 1)))
   (match args
+    (("agent" . rest) (agent-command rest))
+    (("agent-bridge") (agent-bridge))
+    (("acp" . rest) (acp-command rest))
     (() (serve-stdio #:initialize initialize) 0)
     (("standalone") (serve-stdio #:initialize initialize) 0)
     (("daemon")
@@ -294,6 +298,6 @@
                          (string->symbol decision))))
     (("eval" code) (evaluate (default-socket-path) code))
     (("eval" path code) (evaluate path code))
-    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
+    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
                 (current-error-port))
        2)))

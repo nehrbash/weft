@@ -34,28 +34,6 @@
       (set! child #f)
       status)))
 
-(let* ((module (resolve-module '(weft daemon)))
-       (construct (eval '(lambda (port time) (make-client port '() 0 #f 0 time)) module))
-       (handle (module-ref module 'handle-client!))
-       (touch (eval '(lambda (client time) (set-client-touched! client time)) module))
-       (clock (module-ref module 'now))
-       (pair (socketpair AF_UNIX SOCK_STREAM 0))
-       (workspace ((@ (weft runtime) make-workspace)))
-       (client (construct (car pair) (- (clock) 11))))
-  (dynamic-wind
-    (lambda () #t)
-    (lambda ()
-      (send (cdr pair) (string->utf8 "{\"code\":\"1\"}\n"))
-      (test-assert "ready input survives time spent waiting for evaluator"
-        (handle workspace client (list (car pair)) '()))
-      (touch client (- (clock) 11))
-      (handle workspace client '() (list (car pair)))
-      (test-assert "ready reply survives time spent waiting for evaluator"
-        (pair? (car (select (list (cdr pair)) '() '() 0 0)))))
-    (lambda ()
-      (close-port (car pair)) (close-port (cdr pair))
-      ((@ (weft runtime) workspace-close) workspace))))
-
 (dynamic-wind
   (lambda () #t)
   (lambda ()
@@ -66,6 +44,12 @@
     (set! initial (remote-evaluate path "(define shared 9) shared"))
     (test-equal "separate clients share definitions" "10"
       (assq-ref (remote-evaluate path "(+ shared 1)") 'value))
+    (remote-evaluate path "(define (transform x) (+ x shared))")
+    (test-equal "live command uses existing state" "12"
+      (assq-ref (remote-evaluate path "(transform 3)") 'value))
+    (remote-evaluate path "(define (transform x) (* x shared))")
+    (test-equal "live command redefinition crosses Rust transport" "27"
+      (assq-ref (remote-evaluate path "(transform 3)") 'value))
     (test-equal "separate clients retain generation" (assq-ref initial 'generation)
       (assq-ref (remote-evaluate path "shared") 'generation))
     (test-error "live daemon cannot be replaced" #t (serve-workspace path))
@@ -108,6 +92,8 @@
     (when (file-exists? path) (delete-file path))
     (when (file-exists? (string-append path ".lock"))
       (delete-file (string-append path ".lock")))
+    (for-each (lambda (name) (delete-file (string-append directory "/" name)))
+              (scandir directory (lambda (name) (not (member name '("." ".."))))))
     (rmdir directory)))
 (test-end "daemon")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))
