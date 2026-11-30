@@ -149,7 +149,76 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
     (apply original arguments)))
 
 (with-eval-after-load 'acp
-  (advice-add 'acp--start-client :around #'weft-agent--start-local-client))
+  (advice-add 'acp--start-client :around #'weft-agent--start-local-client)
+  (advice-add 'acp-send-request :around #'weft-agent--send-request))
+
+(defun weft-agent--send-request (send &rest arguments)
+  "Recover a hosted request rejected before dispatch after provider failure."
+  (let* ((client (plist-get arguments :client))
+         (request (plist-get arguments :request))
+         (method (map-elt request :method))
+         (failure (plist-get arguments :on-failure)))
+    (if (or (not (map-elt client :weft-local-directory))
+            (plist-get arguments :sync)
+            (not (member method '("session/list" "session/new" "session/load"
+                                  "session/prompt" "session/set_mode"
+                                  "session/set_model" "session/set_config_option"))))
+        (apply send arguments)
+      (apply send
+             (plist-put (copy-sequence arguments) :on-failure
+                        (lambda (error raw)
+                          (if (and (equal (map-elt error 'code) -32000)
+                                   (string-match-p
+                                    "Initialize the client before using sessions\\|Load this session before sending requests"
+                                    (or (map-elt error 'message) ""))
+                                   (not (map-elt client :weft-recovering)))
+                              (weft-agent--recover-request send arguments)
+                            (when failure (funcall failure error raw)))))))))
+
+(defun weft-agent--recover-request (send arguments)
+  (let* ((client (plist-get arguments :client))
+         (request (plist-get arguments :request))
+         (session (map-nested-elt request '(:params sessionId)))
+         (buffer (or (plist-get arguments :buffer)
+                     (map-elt client :context-buffer)))
+         (handlers (map-elt client :notification-handlers))
+         (failure (plist-get arguments :on-failure)))
+    (unless (assq :weft-recovering client)
+      (nconc client (list (cons :weft-recovering nil))))
+    (setf (map-elt client :weft-recovering) t)
+    (cl-labels
+        ((restore ()
+           (setf (map-elt client :notification-handlers) handlers
+                 (map-elt client :weft-recovering) nil))
+         (failed (error raw)
+           (restore)
+           (when failure (funcall failure error raw)))
+         (retry (&rest _)
+           (restore)
+           ;; Bypass the recovery advice: a second rejection must reach the caller.
+           (if (and buffer (not (buffer-live-p buffer)))
+               (when failure
+                 (funcall failure '((code . -32000)
+                                    (message . "Weft tab closed during recovery")) nil))
+             (apply send arguments)))
+         (initialized (_result)
+           (if (or (not session) (equal (map-elt request :method) "session/load"))
+               (retry)
+             ;; The tab already contains history; replay must not duplicate it.
+             (setf (map-elt client :notification-handlers)
+                   (list (lambda (notification)
+                           (unless (and (equal (map-elt notification 'method) "session/update")
+                                        (equal (map-nested-elt notification '(params sessionId)) session))
+                             (dolist (handler handlers) (funcall handler notification))))))
+             (funcall send :client client :buffer buffer
+                      :request `((:method . "session/load")
+                                 (:params . ((sessionId . ,session))))
+                      :on-success #'retry :on-failure #'failed))))
+      (condition-case error
+          (funcall send :client client :buffer buffer
+                   :request (acp-make-initialize-request :protocol-version 1)
+                   :on-success #'initialized :on-failure #'failed)
+        (error (restore) (signal (car error) (cdr error)))))))
 
 (cl-defun weft-agent--observer-ready (&key state acp-request)
   (when (and weft-agent--target

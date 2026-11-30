@@ -289,6 +289,15 @@
                  (get (or (get (get m "params") "update") '()) "sessionUpdate"))) ended))
     (send failure-view "stale-load" "session/load" `(("sessionId" . ,session)))
     (test-assert "failed provider requires a new initialization" (get (response failure-view "stale-load") "error"))
+    (test-assert "failed client can initialize on its existing bridge"
+      (get (initialize failure-view) "result"))
+    (send failure-view "recovered-load" "session/load" `(("sessionId" . ,session)))
+    (test-assert "recovery reloads the same conversation"
+      (get (response failure-view "recovered-load") "result"))
+    (prompt failure-view "recovered-prompt" session "after recovery")
+    (test-assert "recovered bridge accepts a new prompt"
+      (get (response failure-view "recovered-prompt") "result"))
+    (test-equal "recovery does not create another conversation" 2 (method-count "session/new"))
     (call `(("op" . "profile-put") ("name" . "emacs-replace") ("cwd" . ,directory)
             ("argv" . #("guile" "--no-auto-compile" ,fixture))))
     (let* ((old (get (call '(("op" . "open") ("profile" . "emacs-replace"))) "client"))
