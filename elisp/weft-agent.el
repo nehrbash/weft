@@ -33,6 +33,16 @@ An unmapped peer alias is also used as its SSH host."
 (defvar-local weft-agent--session nil)
 (defvar-local weft-agent--directory nil)
 
+(defun weft-agent--start-local-client (original &rest arguments)
+  (if-let* ((directory (map-elt (plist-get arguments :client)
+                                :weft-local-directory)))
+      (let ((default-directory directory))
+        (apply original arguments))
+    (apply original arguments)))
+
+(with-eval-after-load 'acp
+  (advice-add 'acp--start-client :around #'weft-agent--start-local-client))
+
 (cl-defun weft-agent--observer-ready (&key state acp-request)
   (when (and weft-agent--target
              (seq-some (lambda (request)
@@ -169,11 +179,13 @@ An unmapped peer alias is also used as its SSH host."
    :needs-authentication nil :mcp-servers nil
    :client-maker
    (lambda (buffer)
-     ;; The bridge is local even when file navigation uses TRAMP.
-     (let ((default-directory (expand-file-name "~/")))
-       (agent-shell--make-acp-client
-        :command weft-program :command-params (list "acp" "--observe" target)
-        :context-buffer buffer)))))
+     (let* ((default-directory (expand-file-name "~/" "/"))
+            (agent-shell-command-prefix nil)
+            (client (agent-shell--make-acp-client
+                     :command weft-program :command-params (list "acp" "--observe" target)
+                     :context-buffer buffer)))
+       ;; ACP starts lazily after this factory's directory binding has ended.
+       (cons (cons :weft-local-directory default-directory) client)))))
 
 (defun weft-agent-start (target &optional session directory)
   "Open TARGET through local Weft, loading SESSION when supplied.

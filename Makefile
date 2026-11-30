@@ -1,4 +1,7 @@
 .PHONY: build check check-agent-emacs
+# Resolve profile symlinks so linker RUNPATHs remain valid inside Bubblewrap.
+export RUSTFLAGS := $(RUSTFLAGS) -C linker=$(shell readlink -f "$(shell command -v $(CC))")
+
 build:
 	cargo build --locked
 

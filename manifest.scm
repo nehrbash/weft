@@ -2,4 +2,4 @@
              (guix profiles))
 (specifications->manifest
  '("guile" "guile-ares-rs" "guile-json" "guile-websocket" "bubblewrap" "make"
-   "rust" "rust:cargo" "rust:tools" "gcc-toolchain"))
+   "rust" "rust:cargo" "rust:tools" "gcc-toolchain" "coreutils" "bash-minimal"))

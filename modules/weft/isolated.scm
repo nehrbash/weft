@@ -33,10 +33,9 @@
                   "--setenv" "GUILE_LOAD_PATH"
                   (string-join (cons "/weft" (store-paths %load-path)) ":")
                   "--setenv" "WEFT_TRANSPORT" "/weft-transport"
-                  ;; Source builds can refer to profile libraries outside the sandbox.
-                  "--setenv" "LD_LIBRARY_PATH"
+                  "--setenv" "GUILE_EXTENSIONS_PATH"
                   (string-join (store-paths
-                                (string-split (or (getenv "LIBRARY_PATH") "") #\:)) ":")
+                                (string-split (or (getenv "GUILE_EXTENSIONS_PATH") "") #\:)) ":")
                   "--setenv" "GUILE_LOAD_COMPILED_PATH"
                   (string-join (store-paths %load-compiled-path) ":")
                   guile "--no-auto-compile" "-c"
