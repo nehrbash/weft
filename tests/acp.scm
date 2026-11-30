@@ -9,6 +9,7 @@
 (define broker (make-acp-broker state))
 (define operation 0)
 (define cursors '())
+(setenv "WEFT_TEST_ENV" "broker-value")
 (define (get object key) (assoc-ref object key))
 (define (call request) (acp-dispatch broker request))
 (define (open-client)
@@ -85,11 +86,31 @@
           (acp-dispatch isolated `(("op" . "poll") ("client" . ,token) ("after" . 1))))))
     (lambda () (acp-close isolated))))
 
+(let* ((isolated (make-acp-broker #f))
+       (dispatch (lambda (request) (acp-dispatch isolated request))))
+  (dispatch `(("op" . "profile-put") ("name" . "emacs-retire")
+              ("cwd" . ,directory) ("argv" . #("true"))))
+  (let* ((imported (dispatch '(("op" . "import") ("profile" . "emacs-retire") ("sessionId" . "saved"))))
+         (id (get imported "sessionId"))
+         (client (get (dispatch '(("op" . "open") ("profile" . "emacs-retire"))) "client")))
+    (test-error "used profile cannot be forgotten" #t
+      (dispatch '(("op" . "forget-profile") ("profile" . "emacs-retire"))))
+    (dispatch `(("op" . "detach") ("client" . ,client)))
+    (test-assert "idle detached session can be forgotten"
+      (get (dispatch `(("op" . "forget") ("sessionId" . ,id))) "forgotten"))
+    (test-equal "last retired session releases its automatic profile" #()
+      (get (dispatch '(("op" . "profiles"))) "profiles")))
+  (acp-close isolated))
+
 (dynamic-wind
   (lambda () #t)
   (lambda ()
     (call `(("op" . "profile-put") ("name" . "fixture") ("cwd" . ,directory)
+            ("environment" . #("WEFT_TEST_ENV=profile-value"))
             ("argv" . #("guile" "--no-auto-compile" ,fixture))))
+    (test-error "environment rejects entries without names" #t
+      (call `(("op" . "profile-put") ("name" . "invalid-env") ("cwd" . ,directory)
+              ("environment" . #("=value")) ("argv" . #("true")))))
     (test-error "existing profile cannot silently change owner context" #t
       (call `(("op" . "profile-put") ("name" . "fixture") ("cwd" . "/tmp")
               ("argv" . #("guile" "--no-auto-compile" ,fixture)))))
@@ -119,7 +140,13 @@
     (call `(("op" . "detach") ("client" . ,backlog)))
     (define a (open-client))
     (test-assert "provider initializes" (get (initialize a) "result"))
+    (test-equal "profile environment reaches the provider" "profile-value"
+      (call-with-input-file (string-append directory "/environment.scm") read))
+    (test-equal "profile environment does not mutate the broker" "broker-value"
+      (getenv "WEFT_TEST_ENV"))
     (define session (new a "new"))
+    (test-error "attached session cannot be forgotten" #t
+      (call `(("op" . "forget") ("sessionId" . ,session))))
     (test-assert "stable session differs from provider ID" (and session (not (equal? "fixture-1" session))))
     (test-equal "remote cwd cannot redirect owner execution" directory
       (get (get (find (lambda (request) (equal? "session/new" (get request "method"))) (requests)) "params") "cwd"))
@@ -225,11 +252,16 @@
     (prompt b "interrupted" second "wait")
     (acp-close broker)
     (set! broker (make-acp-broker state))
+    (test-equal "profile discovery only exposes connection metadata" '("name" "cwd")
+      (map car (vector-ref (get (call '(("op" . "profiles"))) "profiles") 0)))
+    (delete-file (string-append directory "/environment.scm"))
     (test-equal "accepted interrupted work is not replayed" "interrupted"
       (get (call `(("op" . "operation-status") ("operation" . ,(number->string operation)))) "state"))
     (test-error "old attachment token expires across restart" #t (poll b))
     (define c (open-client))
     (initialize c)
+    (test-equal "profile environment survives broker restore" "profile-value"
+      (call-with-input-file (string-append directory "/environment.scm") read))
     (send c "restore" "session/load" `(("sessionId" . ,session)))
     (define restored (response c "restore"))
     (test-equal "restart restores original broker session" session (get (get restored "result") "sessionId"))
@@ -256,7 +288,25 @@
       (any (lambda (m) (equal? "session_push_end"
                  (get (or (get (get m "params") "update") '()) "sessionUpdate"))) ended))
     (send failure-view "stale-load" "session/load" `(("sessionId" . ,session)))
-    (test-assert "failed provider requires a new initialization" (get (response failure-view "stale-load") "error")))
+    (test-assert "failed provider requires a new initialization" (get (response failure-view "stale-load") "error"))
+    (call `(("op" . "profile-put") ("name" . "emacs-replace") ("cwd" . ,directory)
+            ("argv" . #("guile" "--no-auto-compile" ,fixture))))
+    (let* ((old (get (call '(("op" . "open") ("profile" . "emacs-replace"))) "client"))
+           (module (resolve-module '(weft acp))))
+      (initialize old)
+      (call `(("op" . "detach") ("client" . ,old)))
+      (let ((profile ((module-ref module 'find-profile) broker "emacs-replace"))
+            (set-state (eval '(lambda (profile state) (set-profile-state! profile state)) module)))
+        (set-state profile 'starting)
+        (test-error "forget refuses provider startup race" #t
+          (call '(("op" . "forget-profile") ("profile" . "emacs-replace"))))
+        (set-state profile 'ready))
+      (call '(("op" . "forget-profile") ("profile" . "emacs-replace")))
+      (call `(("op" . "profile-put") ("name" . "emacs-replace") ("cwd" . ,directory)
+              ("argv" . #("guile" "--no-auto-compile" ,fixture))))
+      (let ((replacement (get (call '(("op" . "open") ("profile" . "emacs-replace"))) "client")))
+        (test-assert "retired worker cannot fail a reused profile name"
+          (get (initialize replacement) "result")))))
   (lambda () (acp-close broker)))
 
 (test-end "acp")

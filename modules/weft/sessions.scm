@@ -43,7 +43,7 @@
                              (equal? (assoc-ref (response-headers response) 'sec-websocket-accept)
                                      (make-accept-key key)))
                   (error "Codex WebSocket handshake rejected"))))
-            (rpc "initialize" '((clientInfo . ((name . "weft") (version . "0.11.1")))
+            (rpc "initialize" '((clientInfo . ((name . "weft") (version . "0.12.0")))
                                 (capabilities . ((experimentalApi . #t)))))
             (send '((method . "initialized")))
             (procedure rpc))

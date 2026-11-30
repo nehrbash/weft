@@ -12,6 +12,9 @@
                        ("update" . (("sessionUpdate" . ,kind)
                                     ("content" . (("type" . "text") ("text" . ,text))))))))))
 (define sequence 0)
+(when (getenv "WEFT_TEST_ENV")
+  (call-with-output-file "environment.scm"
+    (lambda (port) (write (getenv "WEFT_TEST_ENV") port))))
 (let loop ()
   (let ((line (read-line)))
     (unless (eof-object? line)

@@ -296,8 +296,12 @@
     (("profiles" peer) (show `(("op" . "profiles") ("peer" . ,peer))))
     (("import" profile id)
      (show `(("op" . "import") ("profile" . ,profile) ("sessionId" . ,id))))
+    (("forget" id)
+     (show `(("op" . "forget") ("sessionId" . ,id))))
+    (("forget-profile" profile)
+     (show `(("op" . "forget-profile") ("profile" . ,profile))))
     (("request") (show (read-message (current-input-port))))
-    (_ (error "Usage: weft agent profile NAME CWD -- ARGV... | peer NAME HOST | peers | list [PEER] | profiles [PEER] | import PROFILE ID | request"))))
+    (_ (error "Usage: weft agent profile NAME CWD -- ARGV... | peer NAME HOST | peers | list [PEER] | profiles [PEER] | import PROFILE ID | forget SESSION | forget-profile PROFILE | request"))))
 
 (define (acp-command args)
   "Expose a hosted local or peer profile as a stdio ACP agent."

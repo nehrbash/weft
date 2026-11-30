@@ -366,6 +366,28 @@ to resume; their references remain available rather than becoming new sessions.
 
 `weft-agent-mode` saves hosted tab references, names, groups and order to
 `$XDG_STATE_HOME/weft/emacs-agents.json`. Failed restores retain their references.
+While enabled, normal local Claude/Codex starts, including panel `+` and provider
+commands, use Weft automatically. `weft-agent-auto-host` selects the providers;
+set it to nil to opt out. Each effective command, directory, process environment
+and MCP configuration gets an immutable reusable profile. Provider model and
+permission defaults remain in agent-shell; saved tabs retain their provider UI.
+The resolved Emacs environment is stored in private broker state and passed as process
+environment, never command-line arguments. Upgrade and restart the broker before
+enabling automatic hosting with a newer Emacs integration.
+Profile discovery lists only names and directories, not launch credentials.
+
+The broker retains at most 128 conversations and 128 launch profiles. Close all
+views of an old conversation, then use `weft agent forget SESSION_ID` to retire
+its broker reference; the provider's own history is untouched. This also removes
+its automatic profile when no other session or attachment uses it. Use
+`weft agent forget-profile PROFILE` to remove an unused launch profile. Busy or
+attached sessions and profiles still in use cannot be forgotten. No conversation
+is silently evicted to make room.
+
+Explicit native resumes/forks, TRAMP directories and command-prefix launches
+retain their direct transport. Use `weft-agent-connect` for an explicit remote
+profile. Automatic hosting does not opt a session into collaboration or send
+prompts to peers; it makes the session available for later attachment and recovery.
 Existing direct agent-shell sessions are not adopted: finish their active turn,
 close the direct connection, then explicitly import their provider ID with
 `weft agent import PROFILE PROVIDER_SESSION_ID` and select the returned session.

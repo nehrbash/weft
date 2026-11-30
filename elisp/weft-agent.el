@@ -24,6 +24,12 @@
 An unmapped peer alias is also used as its SSH host."
   :type '(alist :key-type string :value-type string))
 
+(defcustom weft-agent-auto-host '(claude-code codex)
+  "Local agent identifiers hosted on normal creation while `weft-agent-mode' is enabled.
+Existing direct sessions, explicit native resumes, TRAMP directories and
+`agent-shell-command-prefix' launches keep their original transport."
+  :type '(repeat symbol))
+
 (defvar weft-agent--records nil)
 (defvar weft-agent--loaded nil)
 (defvar weft-agent--timer nil)
@@ -32,6 +38,108 @@ An unmapped peer alias is also used as its SSH host."
 (defvar-local weft-agent--target nil)
 (defvar-local weft-agent--session nil)
 (defvar-local weft-agent--directory nil)
+(defvar-local weft-agent--agent nil)
+(defvar-local weft-agent--tracked nil)
+
+(defun weft-agent--environment (overrides)
+  (let (seen result)
+    (dolist (entry (append overrides process-environment))
+      (let* ((separator (string-search "=" entry))
+             (name (if separator (substring entry 0 separator) entry)))
+        (unless (member name seen)
+          (push name seen)
+          (when separator (push entry result)))))
+    (vconcat (sort result #'string<))))
+
+(defun weft-agent--request (request)
+  "Send REQUEST to the local broker without putting its data in argv."
+  (let ((default-directory (expand-file-name "~/"))
+        (program weft-program)
+        (stderr (make-temp-file "weft-agent-error-")))
+    (unwind-protect
+        (with-temp-buffer
+          (insert (json-serialize request) "\n")
+          (unless (zerop (call-process-region (point-min) (point-max) program
+                                              t (list t stderr) nil "agent" "request"))
+            (erase-buffer)
+            (insert-file-contents stderr)
+            (error "Weft: %s" (string-trim (buffer-string))))
+          (goto-char (point-min))
+          (json-parse-buffer :object-type 'alist :array-type 'list :false-object :false))
+      (delete-file stderr))))
+
+(defun weft-agent--bridge-client (target buffer)
+  (let* ((default-directory (expand-file-name "~/" "/"))
+         (agent-shell-command-prefix nil)
+         (client (agent-shell--make-acp-client
+				  :command weft-program :command-params (list "acp" "--observe" target)
+				  :context-buffer buffer)))
+    ;; ACP starts lazily after this factory's directory binding has ended.
+    (cons (cons :weft-local-directory default-directory) client)))
+
+(defun weft-agent--local-client (client buffer)
+  (with-current-buffer buffer
+    (unless weft-agent--target
+      (let* ((command (map-elt client :command))
+             (program (or (executable-find command) (error "Cannot find agent: %s" command)))
+             (definition
+			  `((argv . ,(vconcat (cons program (map-elt client :command-params))))
+                (cwd . ,(directory-file-name (file-truename default-directory)))
+                (mcpServers . ,(or (agent-shell--mcp-servers) []))
+                (environment . ,(weft-agent--environment (map-elt client :environment-variables)))
+                (inheritEnvironment . :false)))
+             (target (concat "emacs-" (secure-hash 'sha256 (json-serialize definition)))))
+        (let ((registered (weft-agent--request
+                           `((op . "profile-put") (name . ,target) ,@definition))))
+          (unless (and (eq (alist-get 'inheritEnvironment registered) :false)
+                       (equal (alist-get 'environment registered)
+                              (append (alist-get 'environment definition) nil)))
+            (error "Weft broker must support profile environments; upgrade and restart it")))
+        (setq-local weft-agent--target target)))
+    (weft-agent--bridge-client weft-agent--target buffer)))
+
+(defun weft-agent--track (buffer)
+  (with-current-buffer buffer
+    (unless weft-agent--tracked
+      (setq-local weft-agent--tracked t)
+      (add-hook 'kill-buffer-hook #'weft-agent--on-kill nil t)
+      (dolist (event '(init-finished session-title-changed session-restored))
+        (agent-shell-subscribe-to
+		 :shell-buffer buffer :event event
+		 :on-event (lambda (_event) (weft-agent--save-safely))))))
+  (weft-agent--save-safely))
+
+(defun weft-agent--start (original &rest arguments)
+  (let ((config (plist-get arguments :config)))
+    (when (and (not (map-elt config :weft-target))
+               (or (plist-get arguments :session-id)
+                   (plist-get arguments :fork-session-id)))
+      (setq config (copy-tree config))
+      (setf (map-elt config :weft-direct) t)
+      (setq arguments (plist-put arguments :config config)))
+    (apply original arguments)))
+
+(defun weft-agent--initialize-client (&rest _)
+  (let* ((config (map-elt agent-shell--state :agent-config))
+         (client (map-elt agent-shell--state :client)))
+    (when (and client weft-agent-mode
+               (memq (map-elt config :identifier) weft-agent-auto-host)
+               (not (map-elt config :weft-direct))
+               (not (map-elt client :weft-local-directory))
+               (not (file-remote-p default-directory))
+               (not agent-shell-command-prefix)
+               (or (map-elt config :weft-target)
+                   (not (map-nested-elt agent-shell--state '(:session :id)))))
+      (weft-agent--read)
+      (setq-local weft-agent--target (map-elt config :weft-target)
+                  weft-agent--directory default-directory
+                  weft-agent--agent (symbol-name (map-elt config :identifier)))
+      (setf (map-elt agent-shell--state :client)
+            (weft-agent--local-client client (current-buffer)))
+      (setq config (copy-tree config))
+      (setf (map-elt config :weft-target) weft-agent--target
+            (map-elt agent-shell--state :agent-config) config)
+      (weft-agent--track (current-buffer)))))
 
 (defun weft-agent--start-local-client (original &rest arguments)
   (if-let* ((directory (map-elt (plist-get arguments :client)
@@ -78,6 +186,8 @@ An unmapped peer alias is also used as its SSH host."
     (apply original arguments)))
 
 (with-eval-after-load 'agent-shell
+  (advice-add 'agent-shell--start :around #'weft-agent--start)
+  (advice-add 'agent-shell--initialize-client :after #'weft-agent--initialize-client)
   (advice-add 'agent-shell--initiate-session-resume-by-id :around
               #'weft-agent--strict-resume))
 
@@ -126,6 +236,7 @@ An unmapped peer alias is also used as its SSH host."
       (setq weft-agent--session session)
       `((target . ,weft-agent--target) (session . ,session)
         (directory . ,weft-agent--directory) (name . ,(buffer-name))
+        ,@(when weft-agent--agent `((agent . ,weft-agent--agent)))
         ,@(when (and (boundp 'term-panel-group) term-panel-group)
             `((group . ,term-panel-group)))))))
 
@@ -171,23 +282,21 @@ An unmapped peer alias is also used as its SSH host."
             (rename-file temporary weft-agent-state-file t))
         (when (file-exists-p temporary) (delete-file temporary))))))
 
-(defun weft-agent--config (target)
+(defun weft-agent--config (target &optional agent)
   (require 'agent-shell)
+  (let ((config
+         (if agent
+             (copy-tree (agent-shell--resolve-config-designator (intern agent)))
   (agent-shell-make-agent-config
    :identifier 'weft :mode-line-name "Weft" :buffer-name target
    :shell-prompt "Weft> " :shell-prompt-regexp "Weft> "
-   :needs-authentication nil :mcp-servers nil
-   :client-maker
-   (lambda (buffer)
-     (let* ((default-directory (expand-file-name "~/" "/"))
-            (agent-shell-command-prefix nil)
-            (client (agent-shell--make-acp-client
-                     :command weft-program :command-params (list "acp" "--observe" target)
-                     :context-buffer buffer)))
-       ;; ACP starts lazily after this factory's directory binding has ended.
-       (cons (cons :weft-local-directory default-directory) client)))))
+			:needs-authentication nil :mcp-servers nil))))
+    (setf (map-elt config :weft-target) target
+          (map-elt config :client-maker)
+          (lambda (buffer) (weft-agent--bridge-client target buffer)))
+    config))
 
-(defun weft-agent-start (target &optional session directory)
+(defun weft-agent-start (target &optional session directory agent)
   "Open TARGET through local Weft, loading SESSION when supplied.
 DIRECTORY controls Emacs file navigation; the owner profile controls execution."
   (interactive
@@ -199,18 +308,14 @@ DIRECTORY controls Emacs file navigation; the owner profile controls execution."
                              (expand-file-name (or directory default-directory))))
          (navigation-directory default-directory)
          (agent-shell-session-strategy 'new)
-         (buffer (agent-shell-start :config (weft-agent--config target)
+         (buffer (agent-shell-start :config (weft-agent--config target agent)
                                     :session-id session)))
     (with-current-buffer buffer
       (setq-local weft-agent--target target
                   weft-agent--session session
-                  weft-agent--directory navigation-directory)
-      (add-hook 'kill-buffer-hook #'weft-agent--on-kill nil t)
-      (dolist (event '(init-finished session-title-changed session-restored))
-        (agent-shell-subscribe-to
-         :shell-buffer buffer :event event
-         :on-event (lambda (_event) (weft-agent--save-safely)))))
-    (weft-agent--save-safely)
+                  weft-agent--directory navigation-directory
+                  weft-agent--agent agent))
+    (weft-agent--track buffer)
     buffer))
 
 ;;;###autoload
@@ -265,7 +370,7 @@ Unavailable sessions remain in the saved list for a later retry."
           (condition-case error
               (let ((buffer (weft-agent-start
                              (alist-get 'target record) (alist-get 'session record)
-                             (alist-get 'directory record))))
+                             (alist-get 'directory record) (alist-get 'agent record))))
                 (with-current-buffer buffer
                   (rename-buffer (alist-get 'name record) t)
                   (when-let* ((group (alist-get 'group record)))
@@ -280,9 +385,10 @@ Unavailable sessions remain in the saved list for a later retry."
     (user-error "This buffer has no saved Weft session"))
   (let ((target weft-agent--target) (session weft-agent--session)
         (directory weft-agent--directory) (name (buffer-name))
+        (agent weft-agent--agent)
         (weft-agent--stopping t) (kill-buffer-query-functions nil))
     (kill-buffer (current-buffer))
-    (let ((buffer (weft-agent-start target session directory)))
+    (let ((buffer (weft-agent-start target session directory agent)))
       (with-current-buffer buffer (rename-buffer name t))
       (pop-to-buffer buffer))))
 
@@ -291,7 +397,7 @@ Unavailable sessions remain in the saved list for a later retry."
   (setq weft-agent--stopping t))
 
 (define-minor-mode weft-agent-mode
-  "Persist and restore Weft-hosted agent tabs."
+  "Host new local agents and persist and restore Weft tabs."
   :global t :group 'weft-agent
   (when (timerp weft-agent--timer) (cancel-timer weft-agent--timer))
   (setq weft-agent--timer nil)

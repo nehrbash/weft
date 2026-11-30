@@ -23,13 +23,14 @@
   (set-port-encoding! port "UTF-8")
   port)
 
-(define (transport-open arguments)
+(define* (transport-open arguments #:key (environment (environ)))
   (let* ((input (pipe)) (output (pipe))
          (program (transport-program)))
     (for-each private-port! (list (car input) (cdr input) (car output) (cdr output)))
     (catch #t
       (lambda ()
         (let ((pid (spawn program (cons program arguments)
+                          #:environment environment
                           #:input (car input) #:output (cdr output)
                           #:error (current-error-port))))
           (close-port (car input)) (close-port (cdr output))
