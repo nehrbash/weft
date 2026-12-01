@@ -1,4 +1,4 @@
-use crate::frame::{MAX_FRAME, read_raw, write_raw};
+use crate::frame::{MAX_FRAME, PROVIDER_FRAME, read_raw, write_raw};
 use std::io;
 use std::process::Stdio;
 use std::time::Duration;
@@ -267,7 +267,7 @@ pub async fn provider(args: &[String]) -> io::Result<()> {
         tokio::io::stdin(),
         tokio::io::stdout(),
         Deadlines {
-            frame_limit: 131072,
+            frame_limit: PROVIDER_FRAME,
             ..Deadlines::default()
         },
     )
@@ -424,6 +424,22 @@ mod tests {
         output.read_to_end(&mut bytes).await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(bytes, b"/tmp/unset\n");
+    }
+
+    #[tokio::test]
+    async fn provider_relays_multi_megabyte_frames() {
+        run_process(
+            &arguments("printf '%02097152d\\n' 0"),
+            Some("/tmp"),
+            std::io::Cursor::new(Vec::<u8>::new()),
+            tokio::io::sink(),
+            Deadlines {
+                frame_limit: PROVIDER_FRAME,
+                ..deadlines()
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
