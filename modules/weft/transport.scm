@@ -50,7 +50,7 @@
   (with-mutex (vector-ref transport 3)
     (when (vector-ref transport 4) (error "Transport is closed"))
     (let ((port (vector-ref transport 2)))
-      (scm->json value port) (newline port) (force-output port))))
+      (scm->json value port #:unicode #t) (newline port) (force-output port))))
 
 (define (transport-ready? transport seconds)
   (let* ((port (vector-ref transport 1))

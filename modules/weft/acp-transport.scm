@@ -52,7 +52,7 @@
           value))))
 
 (define (write-message port value)
-  (display (scm->json-string value) port)
+  (display (scm->json-string value #:unicode #t) port)
   (newline port)
   (force-output port))
 
@@ -283,7 +283,7 @@
 
 (define (agent-command args)
   (define (show request)
-    (display (scm->json-string (agent-request request))) (newline) 0)
+    (display (scm->json-string (agent-request request) #:unicode #t)) (newline) 0)
   (match args
     (("profile" name cwd "--" argv ...)
      (show `(("op" . "profile-put") ("name" . ,name) ("cwd" . ,cwd)
@@ -389,7 +389,7 @@
                     (error "Agent owner restarted; reload the saved session without resending pending prompts"))
                   (set! held (append held (map (lambda (event) (assoc-ref event "message"))
                                               (vector->list (assoc-ref reply "events")))))
-                  (when (> (string-length (scm->json-string (list->vector held))) maximum-frame)
+                  (when (> (string-length (scm->json-string (list->vector held) #:unicode #t)) maximum-frame)
                     (error "Observer buffer exceeded limit; reconnect and load history"))
                   (set! cursor (assoc-ref reply "cursor"))
                   (flush-held!)))

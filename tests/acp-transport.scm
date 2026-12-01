@@ -76,7 +76,8 @@
     (let* ((opened (call '(("op" . "open") ("profile" . "remote/codex") ("observe" . #t))))
            (client (assoc-ref opened "client")))
       (test-assert "local route token hides remote token" (not (equal? client "remote-client")))
-      (let* ((payload "$(touch /tmp/weft-never-execute); `id`\nquoted ' text")
+      (let* ((payload (string-append "$(touch /tmp/weft-never-execute); `id`\nquoted ' text"
+                                     (list->string (map integer->char (iota 32)))))
              (reply (call `(("op" . "send") ("client" . ,client) ("operation" . "one")
                             ("message" . (("id" . 2) ("method" . "session/prompt") ("params" . (("text" . ,payload)))))))))
         (test-equal "remote token is restored only inside broker" "remote-client"

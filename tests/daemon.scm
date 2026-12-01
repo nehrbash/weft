@@ -42,6 +42,11 @@
     (test-equal "initializer available" "42"
       (assq-ref (remote-evaluate path "initialized") 'value))
     (set! initial (remote-evaluate path "(define shared 9) shared"))
+    (let ((controls (list->string (map integer->char (iota 32)))))
+      (test-equal "control characters cross request and response transports" controls
+        (assq-ref (remote-evaluate path
+                    (string-append "(display " (object->string controls) ")"))
+                  'output)))
     (test-equal "separate clients share definitions" "10"
       (assq-ref (remote-evaluate path "(+ shared 1)") 'value))
     (remote-evaluate path "(define (transform x) (+ x shared))")
