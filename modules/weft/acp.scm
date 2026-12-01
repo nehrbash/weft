@@ -138,9 +138,23 @@
 
 (define (rpc-result id result)
   `(("jsonrpc" . "2.0") ("id" . ,id) ("result" . ,result)))
-(define (rpc-error id message)
+(define* (rpc-error id message #:optional data)
   `(("jsonrpc" . "2.0") ("id" . ,id)
-    ("error" . (("code" . -32000) ("message" . ,message)))))
+    ("error" . (("code" . -32000) ("message" . ,message)
+                ,@(if data `(("data" . ,data)) '())))))
+(define (broker-error-data reason disposition)
+  `(("weft" . (("reason" . ,reason) ("disposition" . ,disposition)))))
+(define (provider-error failure)
+  ;; Provider-supplied data must not impersonate broker recovery instructions.
+  (if (assoc "data" failure)
+      (put failure "data" `(("providerError" . ,(j failure "data"))))
+      failure))
+(define (failure-message key args)
+  (cond
+    ((and (>= (length args) 3) (string? (cadr args)) (list? (caddr args)))
+     (apply format #f (cadr args) (caddr args)))
+    ((and (pair? args) (string? (car args))) (car args))
+    (else (format #f "~a: ~s" key args))))
 (define (emit! client message)
   (unless (client-stale? client)
     (let* ((size (json-size message))
@@ -184,7 +198,7 @@
 (define (reply! broker client id result operation)
   (operation-complete! broker operation)
   (emit! client (rpc-result id result)))
-(define (reject! broker client id message operation)
+(define* (reject! broker client id message operation #:optional data)
   (operation-complete! broker operation)
   (when id
     (let* ((queued (client-events client))
@@ -197,10 +211,10 @@
                  (head (take queued position)) (tail (drop queued position))
                  (seq (j foreign "seq")))
             (set-client-events! client
-              (append head (list `(("seq" . ,seq) ("message" . ,(rpc-error id message))))
+              (append head (list `(("seq" . ,seq) ("message" . ,(rpc-error id message data))))
                       (map (lambda (event) (put event "seq" (+ 1 (j event "seq")))) tail)))
             (set-client-next! client (+ 1 (client-next client))))
-          (emit! client (rpc-error id message))))))
+          (emit! client (rpc-error id message data))))))
 
 (define (enqueue! profile message)
   (when (> (length (profile-outgoing profile)) 128) (error "Provider request queue is full"))
@@ -389,7 +403,9 @@
                    (set! result (put result "sessionId" (session-id session))))))
            (when (and session (equal? method "session/prompt")) (finish-turn! broker session))
            (operation-complete! broker operation)
-           (let ((reply (if failure (put message "id" id) (rpc-result id result))))
+           (let ((reply (if failure
+                            (put (put message "id" id) "error" (provider-error failure))
+                            (rpc-result id result))))
              (if (equal? method "session/load") (replay! client reply) (emit! client reply)))))))))
 
 (define (provider-message! broker profile message)
@@ -405,14 +421,17 @@
   (set-profile-state! profile 'failed)
   (set-profile-init! profile #f)
   (for-each (lambda (waiter)
-              (reject! broker (car waiter) (cadr waiter) "Provider connection failed" (caddr waiter)))
+              (reject! broker (car waiter) (cadr waiter) "Provider connection failed" (caddr waiter)
+                       (broker-error-data "provider-disconnected" "uncertain")))
             (profile-waiters profile))
   (set-profile-waiters! profile '())
   (for-each
     (lambda (entry)
       (let ((data (cdr entry)))
         (when (car data)
-          (emit! (car data) (rpc-error (cadr data) "Provider disconnected; operation outcome is uncertain")))))
+          (emit! (car data)
+                 (rpc-error (cadr data) "Provider disconnected; operation outcome is uncertain"
+                            (broker-error-data "provider-disconnected" "uncertain"))))))
     (profile-pending profile))
   (set-profile-pending! profile '())
   (set-profile-permissions! profile '())
@@ -582,7 +601,8 @@
            (begin
              (set-profile-waiters! profile (cons (list client id operation) (profile-waiters profile)))
              (start-provider! broker profile))))
-      ((not (client-initialized? client)) (error "Initialize the client before using sessions"))
+      ((not (client-initialized? client))
+       (throw 'acp-rejection "not-initialized" "Initialize the client before using sessions"))
       ((equal? method "session/list")
        (reply! broker client id
                `(("sessions" . ,(list->vector (map session-row
@@ -594,7 +614,8 @@
                         "session/set_model" "session/set_config_option"))
        (let ((session (client-session client)))
          (unless (and session (equal? (session-id session) (j params "sessionId"))
-                      (session-loaded? session)) (error "Load this session before sending requests"))
+                      (session-loaded? session))
+           (throw 'acp-rejection "session-not-loaded" "Load this session before sending requests"))
          (cond
            ((equal? method "session/cancel")
             (unless (eq? client (session-controller session)) (error "Only the active controller can cancel"))
@@ -656,8 +677,10 @@
           (catch #t
             (lambda () (client-message! broker client message operation))
             (lambda (key . args)
-              (reject! broker client (j message "id")
-                       (format #f "~a" (if (and (pair? args) (string? (car args))) (car args) args)) operation)))
+              (if (eq? key 'acp-rejection)
+                  (reject! broker client (j message "id") (cadr args) operation
+                           (broker-error-data (car args) "not-dispatched"))
+                  (reject! broker client (j message "id") (failure-message key args) operation))))
           `(("accepted" . #t) ("state" . ,(j (assoc-ref (broker-operations broker) operation) "state")))))))
 
 (define (validate-profile request)

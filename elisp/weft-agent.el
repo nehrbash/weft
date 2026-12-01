@@ -40,6 +40,7 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 (defvar-local weft-agent--directory nil)
 (defvar-local weft-agent--agent nil)
 (defvar-local weft-agent--tracked nil)
+(defvar-local weft-agent--replacement nil)
 
 (defun weft-agent--environment (overrides)
   (let (seen result)
@@ -153,72 +154,26 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
   (advice-add 'acp-send-request :around #'weft-agent--send-request))
 
 (defun weft-agent--send-request (send &rest arguments)
-  "Recover a hosted request rejected before dispatch after provider failure."
-  (let* ((client (plist-get arguments :client))
-         (request (plist-get arguments :request))
-         (method (map-elt request :method))
-         (failure (plist-get arguments :on-failure)))
-    (if (or (not (map-elt client :weft-local-directory))
-            (plist-get arguments :sync)
-            (not (member method '("session/list" "session/new" "session/load"
-                                  "session/prompt" "session/set_mode"
-                                  "session/set_model" "session/set_config_option"))))
-        (apply send arguments)
-      (apply send
-             (plist-put (copy-sequence arguments) :on-failure
-                        (lambda (error raw)
-                          (if (and (equal (map-elt error 'code) -32000)
-                                   (string-match-p
-                                    "Initialize the client before using sessions\\|Load this session before sending requests"
-                                    (or (map-elt error 'message) ""))
-                                   (not (map-elt client :weft-recovering)))
-                              (weft-agent--recover-request send arguments)
-                            (when failure (funcall failure error raw)))))))))
-
-(defun weft-agent--recover-request (send arguments)
-  (let* ((client (plist-get arguments :client))
-         (request (plist-get arguments :request))
-         (session (map-nested-elt request '(:params sessionId)))
-         (buffer (or (plist-get arguments :buffer)
-                     (map-elt client :context-buffer)))
-         (handlers (map-elt client :notification-handlers))
-         (failure (plist-get arguments :on-failure)))
-    (unless (assq :weft-recovering client)
-      (nconc client (list (cons :weft-recovering nil))))
-    (setf (map-elt client :weft-recovering) t)
-    (cl-labels
-        ((restore ()
-           (setf (map-elt client :notification-handlers) handlers
-                 (map-elt client :weft-recovering) nil))
-         (failed (error raw)
-           (restore)
-           (when failure (funcall failure error raw)))
-         (retry (&rest _)
-           (restore)
-           ;; Bypass the recovery advice: a second rejection must reach the caller.
-           (if (and buffer (not (buffer-live-p buffer)))
-               (when failure
-                 (funcall failure '((code . -32000)
-                                    (message . "Weft tab closed during recovery")) nil))
-             (apply send arguments)))
-         (initialized (_result)
-           (if (or (not session) (equal (map-elt request :method) "session/load"))
-               (retry)
-             ;; The tab already contains history; replay must not duplicate it.
-             (setf (map-elt client :notification-handlers)
-                   (list (lambda (notification)
-                           (unless (and (equal (map-elt notification 'method) "session/update")
-                                        (equal (map-nested-elt notification '(params sessionId)) session))
-                             (dolist (handler handlers) (funcall handler notification))))))
-             (funcall send :client client :buffer buffer
-                      :request `((:method . "session/load")
-                                 (:params . ((sessionId . ,session))))
-                      :on-success #'retry :on-failure #'failed))))
-      (condition-case error
-          (funcall send :client client :buffer buffer
-                   :request (acp-make-initialize-request :protocol-version 1)
-                   :on-success #'initialized :on-failure #'failed)
-        (error (restore) (signal (car error) (cdr error)))))))
+  "Add a reconnect action to authoritative hosted-connection failures."
+  (let ((client (plist-get arguments :client))
+        (failure (plist-get arguments :on-failure)))
+    (when (and failure (map-elt client :weft-local-directory))
+      (setq arguments
+            (plist-put
+             (copy-sequence arguments) :on-failure
+             (lambda (error raw)
+               (when (member (map-nested-elt error '(data weft reason))
+                             '("not-initialized" "session-not-loaded" "provider-disconnected"))
+                 (setq error (copy-tree error))
+                 (setf (map-elt error 'message)
+                       (concat (map-elt error 'message)
+                               (if (or weft-agent--session
+                                       (and (boundp 'agent-shell--state)
+                                            (map-nested-elt agent-shell--state '(:session :id))))
+                                   " Use M-x weft-agent-reconnect to restore this session without resubmitting work."
+                                 " Start a new hosted tab."))))
+               (funcall failure error raw)))))
+    (apply send arguments)))
 
 (cl-defun weft-agent--observer-ready (&key state acp-request)
   (when (and weft-agent--target
@@ -448,17 +403,45 @@ Unavailable sessions remain in the saved list for a later retry."
                             (error-message-string error)))))))))
 
 (defun weft-agent-reconnect ()
-  "Reconnect this hosted tab by its saved ID, without resubmitting work."
+  "Restore this hosted tab without submitting work or discarding a failed tab."
   (interactive)
   (unless (and weft-agent--target weft-agent--session)
     (user-error "This buffer has no saved Weft session"))
-  (let ((target weft-agent--target) (session weft-agent--session)
-        (directory weft-agent--directory) (name (buffer-name))
-        (agent weft-agent--agent)
-        (weft-agent--stopping t) (kill-buffer-query-functions nil))
-    (kill-buffer (current-buffer))
-    (let ((buffer (weft-agent-start target session directory agent)))
-      (with-current-buffer buffer (rename-buffer name t))
+  (when (shell-maker-busy)
+    (user-error "Wait for the current request to finish before reconnecting"))
+  (if (buffer-live-p weft-agent--replacement)
+      (pop-to-buffer weft-agent--replacement)
+    (let* ((old-buffer (current-buffer))
+           (name (buffer-name))
+           (weft-agent--stopping t)
+           (buffer (weft-agent-start weft-agent--target weft-agent--session
+                                     weft-agent--directory weft-agent--agent))
+           subscription)
+      (setq weft-agent--replacement buffer)
+      (when-let* ((client (map-elt agent-shell--state :client)))
+        (acp-shutdown :client client))
+      (setq subscription
+            (agent-shell-subscribe-to
+             :shell-buffer buffer :event 'init-finished
+             :on-event
+             (lambda (_event)
+               (when (agent-shell-initialized-p)
+                 (agent-shell-unsubscribe :subscription subscription)
+                 (when (buffer-live-p old-buffer)
+                   (let ((draft (with-current-buffer old-buffer
+                                  (agent-shell--prompt-input)))
+                         (history (buffer-local-value 'comint-input-ring old-buffer))
+                         (group (and (boundp 'term-panel-group)
+                                     (buffer-local-value 'term-panel-group old-buffer))))
+                     (setq-local comint-input-ring history)
+                     (when group (setq-local term-panel-group group))
+                     (when draft
+                       (agent-shell-insert :shell-buffer buffer :text draft :no-focus t))
+                     (let ((weft-agent--stopping t)
+                           (kill-buffer-query-functions nil))
+                       (kill-buffer old-buffer))
+                     (rename-buffer name t)
+                     (weft-agent--save-safely)))))))
       (pop-to-buffer buffer))))
 
 (defun weft-agent--shutdown ()

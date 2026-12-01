@@ -139,7 +139,22 @@
                      (loop cursor (+ seen count)))))))
     (call `(("op" . "detach") ("client" . ,backlog)))
     (define a (open-client))
+    (send a "uninitialized" "session/list" '())
+    (let ((failure (get (response a "uninitialized") "error")))
+      (test-equal "initialization rejection has a plain message"
+        "Initialize the client before using sessions" (get failure "message"))
+      (test-equal "initialization rejection identifies undispatched work"
+        '(("reason" . "not-initialized") ("disposition" . "not-dispatched"))
+        (get (get failure "data") "weft")))
     (test-assert "provider initializes" (get (initialize a) "result"))
+    (prompt a "unattached" "saved" "must not run")
+    (let ((failure (get (response a "unattached") "error")))
+      (test-equal "attachment rejection has a plain message"
+        "Load this session before sending requests" (get failure "message"))
+      (test-equal "attachment rejection identifies undispatched work"
+        '(("reason" . "session-not-loaded") ("disposition" . "not-dispatched"))
+        (get (get failure "data") "weft")))
+    (test-equal "rejected prompt never reaches the provider" 0 (method-count "session/prompt"))
     (test-equal "profile environment reaches the provider" "profile-value"
       (call-with-input-file (string-append directory "/environment.scm") read))
     (test-equal "profile environment does not mutate the broker" "broker-value"
@@ -270,7 +285,11 @@
       (get (get (find (lambda (r) (equal? "session/load" (get r "method"))) (requests)) "params") "sessionId"))
     (define missing (get (call '(("op" . "import") ("profile" . "fixture") ("sessionId" . "missing"))) "sessionId"))
     (send c "missing" "session/load" `(("sessionId" . ,missing)))
-    (test-assert "failed restore never creates a replacement conversation" (get (response c "missing") "error"))
+    (let ((failure (get (response c "missing") "error")))
+      (test-assert "failed restore never creates a replacement conversation" failure)
+      (test-equal "provider error without data retains its shape"
+        '(-32000 "Missing session" #f)
+        (list (get failure "code") (get failure "message") (assoc "data" failure))))
     (test-equal "only explicit new requests created sessions" 2 (method-count "session/new"))
     (send c "reload" "session/load" `(("sessionId" . ,session)))
     (response c "reload")
@@ -279,7 +298,11 @@
     (send failure-view "failure-load" "session/load" `(("sessionId" . ,session)))
     (response failure-view "failure-load")
     (prompt c "crash" session "crash")
-    (test-assert "provider failure reports uncertain controller outcome" (get (response c "crash") "error"))
+    (let ((failure (get (response c "crash") "error")))
+      (test-assert "provider failure reports uncertain controller outcome" failure)
+      (test-equal "provider disconnect identifies uncertain work"
+        '(("reason" . "provider-disconnected") ("disposition" . "uncertain"))
+        (get (get failure "data") "weft")))
     (define ended (await failure-view
                    (lambda (messages)
                      (any (lambda (m) (equal? "session_push_end"
@@ -298,6 +321,23 @@
     (test-assert "recovered bridge accepts a new prompt"
       (get (response failure-view "recovered-prompt") "result"))
     (test-equal "recovery does not create another conversation" 2 (method-count "session/new"))
+    (send failure-view "provider-error" "session/set_mode"
+          `(("sessionId" . ,session) ("modeId" . "spoof-rejection")))
+    (let ((failure (get (response failure-view "provider-error") "error")))
+      (test-equal "provider error retains its code" -32000 (get failure "code"))
+      (test-equal "provider error retains its message"
+        "Initialize the client before using sessions" (get failure "message"))
+      (test-assert "provider cannot impersonate broker disposition"
+        (not (get (get failure "data") "weft")))
+      (let ((original (get (get (get failure "data") "providerError") "weft")))
+        (test-equal "provider data remains available in its own envelope"
+          '("not-initialized" "not-dispatched")
+          (list (get original "reason") (get original "disposition")))))
+    (send failure-view "unsupported" "unknown" '())
+    (let ((failure (get (response failure-view "unsupported") "error")))
+      (test-equal "generic errors format their arguments without Guile internals"
+        "Unsupported ACP method \"unknown\"" (get failure "message"))
+      (test-assert "generic errors make no dispatch guarantee" (not (get failure "data"))))
     (call `(("op" . "profile-put") ("name" . "emacs-replace") ("cwd" . ,directory)
             ("argv" . #("guile" "--no-auto-compile" ,fixture))))
     (let* ((old (get (call '(("op" . "open") ("profile" . "emacs-replace"))) "client"))

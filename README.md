@@ -359,7 +359,9 @@ rejected. New views attach while idle; existing observers receive later turns.
 Disconnecting an editor leaves the provider running. An unanswered permission is
 cancelled when its controlling attachment disconnects or its lease expires.
 `M-x weft-agent-reconnect` reloads the saved conversation without repeating a
-prompt. Lost acknowledgements are reported as uncertain, never blindly retried.
+prompt. It retains the unsent draft, input history, and tab group. Failed requests
+are never resubmitted automatically; rejected input remains in input history.
+Lost acknowledgements are reported as uncertain, never blindly retried.
 History-retention gaps require an idle reload; they are not displayed as complete
 history. Empty conversations may not yet be saved by the provider and can fail
 to resume; their references remain available rather than becoming new sessions.
