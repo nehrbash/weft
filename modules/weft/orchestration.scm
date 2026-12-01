@@ -99,12 +99,14 @@
   (copy-tree (filter (lambda (entry) (not (memq (car entry) '(prompt spec))))
                      (find-turn state id))))
 
-(define* (owner-post! state text #:key (from 'owner) turn)
+(define* (owner-post! state text #:key (from 'owner) turn session)
   (ensure-open state)
-  (unless (and (string? text) (<= (string-length text) 65536) (symbol? from))
-    (error "Expected message text up to 65536 characters and sender symbol"))
+  (unless (and (string? text) (<= (string-length text) 65536) (symbol? from)
+               (or (not session) (string? session)))
+    (error "Expected message text up to 65536 characters, sender symbol and optional session ID"))
   (let* ((id (fresh-id! state))
-         (message `((id . ,id) (from . ,from) (text . ,(bounded text 16384)) (turn . ,turn))))
+         (message `((id . ,id) (from . ,from) (text . ,(bounded text 16384)) (turn . ,turn)
+                    (session . ,session))))
     (set-messages! state (take (cons message (messages state))
                               (min 256 (+ 1 (length (messages state))))))
     (when (notifier state)
@@ -304,7 +306,7 @@
   (ensure-open state)
   (unless (and (symbol? provider) (or (not session) (string? session)) (string? text))
     (error "Expected provider symbol, session ID string or #f, and text"))
-  (let* ((id (owner-post! state text #:from provider))
+  (let* ((id (owner-post! state text #:from provider #:session session))
          (mark (and session (assoc-ref (pushed state) session)))
          ;; A session's first finish after a push answers it; pushing that onward
          ;; lets two sessions that watch each other ping-pong.

@@ -528,7 +528,10 @@
     ("profile" . ,(j (profile-definition (session-profile session)) "name"))
     ("cwd" . ,(j (profile-definition (session-profile session)) "cwd"))
     ("title" . ,(or (j (session-metadata session) "title") (session-id session)))
-    ("busy" . ,(and (session-prompt session) #t))))
+    ("busy" . ,(and (session-prompt session) #t))
+    ,@(if (session-provider session)
+          `(("providerSessionId" . ,(session-provider session)))
+          '())))
 
 (define (load-session! broker client message operation)
   (when (client-busy? client) (error "Current session is busy"))

@@ -444,6 +444,42 @@ Unavailable sessions remain in the saved list for a later retry."
                      (weft-agent--save-safely)))))))
       (pop-to-buffer buffer))))
 
+(defun weft-agent--hosted-session (native)
+  "Return the local broker row whose provider session is NATIVE."
+  (seq-find (lambda (row) (equal (alist-get 'providerSessionId row) native))
+            (alist-get 'sessions
+                       (json-parse-string (weft--call "agent" "list")
+                                          :object-type 'alist :array-type 'list))))
+
+;;;###autoload
+(defun weft-agent-focus-session (session)
+  "Show the tab hosting SESSION, opening one when it is hosted but not shown.
+SESSION is a broker session ID or a PROVIDER:ID native ID from a turn hook.
+Native sessions the broker does not host are left alone: another process may
+still be writing them."
+  (weft-agent--read)
+  (let* ((native (if (string-match "\\`\\(claude\\|codex\\):\\(.+\\)\\'" session)
+                     (match-string 2 session)
+                   session))
+         (row (unless (seq-some (lambda (buffer)
+                                  (equal (buffer-local-value 'weft-agent--session buffer) session))
+                                (weft-agent--buffers))
+                (weft-agent--hosted-session native)))
+         (id (if row (alist-get 'sessionId row) session))
+         (buffer (or (seq-find (lambda (buffer)
+                                 (equal (buffer-local-value 'weft-agent--session buffer) id))
+                               (weft-agent--buffers))
+                     (when row
+                       (weft-agent-start (alist-get 'profile row) id (alist-get 'cwd row)
+                                         (alist-get 'agent
+                                                    (seq-find (lambda (record)
+                                                                (equal (alist-get 'session record) id))
+                                                              weft-agent--records)))))))
+    (unless buffer (user-error "No Weft-hosted tab for %s" session))
+    (agent-shell--display-buffer buffer)
+    (select-frame-set-input-focus (window-frame (get-buffer-window buffer t)))
+    buffer))
+
 (defun weft-agent--shutdown ()
   (weft-agent--save-safely)
   (setq weft-agent--stopping t))

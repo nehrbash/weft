@@ -165,6 +165,8 @@
 (test-equal "provider watcher notified for each turn" 2 (length (call 'notice-inbox 'auditor)))
 (test-equal "turn-finished still posts owner inbox" "rename done"
   (assq-ref (car (last-pair (call 'owner-messages))) 'text))
+(test-equal "owner message names the finishing session" "codex:abc"
+  (assq-ref (car (last-pair (call 'owner-messages))) 'session))
 (define notice-cursor (assq-ref (car lead-notices) 'id))
 (test-equal "cursor hides read notices" '() (call 'notice-inbox 'lead notice-cursor))
 (pump (call 'agent-send! 'worker "handoff"))

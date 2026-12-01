@@ -305,6 +305,10 @@
     (test-equal "recovery loads provider session once" 1 (method-count "session/load"))
     (test-equal "provider identity retained through restart" "fixture-1"
       (get (get (find (lambda (r) (equal? "session/load" (get r "method"))) (requests)) "params") "sessionId"))
+    (test-equal "session rows expose the provider identity" "fixture-1"
+      (get (find (lambda (row) (equal? session (get row "sessionId")))
+                 (vector->list (get (call '(("op" . "sessions"))) "sessions")))
+           "providerSessionId"))
     (define missing (get (call '(("op" . "import") ("profile" . "fixture") ("sessionId" . "missing"))) "sessionId"))
     (send c "missing" "session/load" `(("sessionId" . ,missing)))
     (let ((failure (get (response c "missing") "error")))

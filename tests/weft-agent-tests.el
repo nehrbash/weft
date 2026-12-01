@@ -440,3 +440,56 @@
          :config restored)))))
 
 ;;; weft-agent-tests.el ends here
+
+(defmacro weft-agent-test--focusing (rows &rest body)
+  "Run BODY with the broker listing ROWS and display side effects recorded."
+  (declare (indent 1))
+  `(let (shown started)
+     (cl-letf (((symbol-function 'weft--call)
+                (lambda (&rest _) (json-encode (list (cons 'sessions (vconcat ,rows))))))
+               ((symbol-function 'agent-shell--display-buffer)
+                (lambda (buffer) (push buffer shown)))
+               ((symbol-function 'select-frame-set-input-focus) #'ignore)
+               ((symbol-function 'get-buffer-window) (lambda (&rest _) (selected-window)))
+               ((symbol-function 'weft-agent-start)
+                (lambda (&rest args)
+                  (push args started)
+                  (let ((buffer (generate-new-buffer " weft-started")))
+                    (with-current-buffer buffer
+                      (setq-local weft-agent--target (car args)
+                                  weft-agent--session (cadr args)))
+                    buffer))))
+       ,@body)))
+
+(ert-deftest weft-agent-focus-session-shows-open-tab ()
+  (weft-agent-test--with-state
+    (let ((tab (generate-new-buffer " weft-tab")))
+      (unwind-protect
+          (progn
+            (with-current-buffer tab
+              (setq-local weft-agent--target "emacs-1" weft-agent--session "owner:a"))
+            (weft-agent-test--focusing
+                '(((sessionId . "owner:a") (profile . "emacs-1") (cwd . "/tmp/")
+                   (providerSessionId . "native-a")))
+              (should (eq tab (weft-agent-focus-session "claude:native-a")))
+              (should (equal shown (list tab)))
+              (should-not started)))
+        (kill-buffer tab)))))
+
+(ert-deftest weft-agent-focus-session-opens-hosted-session ()
+  (weft-agent-test--with-state
+    (weft-agent-test--focusing
+        '(((sessionId . "owner:b") (profile . "emacs-2") (cwd . "/tmp/")
+           (providerSessionId . "native-b")))
+      (let ((buffer (weft-agent-focus-session "codex:native-b")))
+        (unwind-protect
+            (progn
+              (should (equal (car started) '("emacs-2" "owner:b" "/tmp/" nil)))
+              (should (equal shown (list buffer))))
+          (kill-buffer buffer))))))
+
+(ert-deftest weft-agent-focus-session-leaves-unhosted-sessions ()
+  (weft-agent-test--with-state
+    (weft-agent-test--focusing '()
+      (should-error (weft-agent-focus-session "claude:terminal") :type 'user-error)
+      (should-not started))))
