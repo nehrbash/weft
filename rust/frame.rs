@@ -2,10 +2,11 @@ use std::{io, time::Duration};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
-pub const MAX_FRAME: usize = 1024 * 1024;
-pub const IPC_LIMIT: usize = MAX_FRAME * 2;
 /// One ACP line can carry a whole tool result or base64 image; exceeding this kills the provider.
 pub const PROVIDER_FRAME: usize = 16 * 1024 * 1024;
+/// Socket frames wrap one ACP message in a broker envelope; keep in sync with acp.scm message-limit.
+pub const MAX_FRAME: usize = PROVIDER_FRAME + 1024 * 1024;
+pub const IPC_LIMIT: usize = MAX_FRAME * 2;
 
 pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

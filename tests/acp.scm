@@ -26,7 +26,7 @@
     (set! cursors (acons client (get reply "cursor") (alist-delete client cursors)))
     (map (lambda (event) (get event "message")) events)))
 (define (await client predicate)
-  (let loop ((left 300) (messages '()))
+  (let loop ((left 1500) (messages '()))
     (let ((all (append messages (poll client))))
       (cond ((predicate all) all)
             ((zero? left) (error "ACP fixture timed out" all))
@@ -64,7 +64,7 @@
         (let* ((imported (acp-dispatch isolated `(("op" . "import") ("profile" . "aggregate")
                                                 ("sessionId" . ,(number->string i)))))
                (session ((module-ref module 'find-session) isolated (get imported "sessionId"))))
-          (set-metadata session `(("title" . ,(make-string 30000 #\x))))))
+          (set-metadata session `(("title" . ,(make-string 1700000 #\x))))))
       (let* ((opened (acp-dispatch isolated '(("op" . "open") ("profile" . "aggregate"))))
              (token (get opened "client"))
              (client ((module-ref module 'find-client) isolated token)))
@@ -82,8 +82,16 @@
         ((module-ref module 'emit!) client
           `(("jsonrpc" . "2.0") ("method" . "session/update")
             ("params" . (("text" . ,(make-string 300000 #\x))))))
-        (test-error "oversized notification creates an explicit cursor gap" #t
-          (acp-dispatch isolated `(("op" . "poll") ("client" . ,token) ("after" . 1))))))
+        (let ((reply (acp-dispatch isolated `(("op" . "poll") ("client" . ,token) ("after" . 1)))))
+          (test-equal "notification larger than one poll batch is delivered alone" 2
+            (get reply "cursor"))
+          (test-equal "large notification arrives intact" 300000
+            (string-length (get (get (get (vector-ref (get reply "events") 0) "message") "params") "text"))))
+        ((module-ref module 'emit!) client
+          `(("jsonrpc" . "2.0") ("method" . "session/update")
+            ("params" . (("text" . ,(make-string 17000000 #\x))))))
+        (test-error "notification beyond the provider frame creates an explicit cursor gap" #t
+          (acp-dispatch isolated `(("op" . "poll") ("client" . ,token) ("after" . 2))))))
     (lambda () (acp-close isolated))))
 
 (let* ((isolated (make-acp-broker #f))
@@ -207,6 +215,20 @@
     (test-error "operation ID cannot change payload" #t
       (call (acons "message" '(("jsonrpc" . "2.0") ("id" . 90) ("method" . "session/new"))
                    (alist-delete "message" duplicate))))
+    (prompt a "big-prompt" session (make-string 200000 #\x))
+    (test-assert "prompt far beyond one poll batch reaches the provider"
+      (get (response a "big-prompt") "result"))
+    (set! operation (+ operation 1))
+    (test-assert "message beyond the ACP limit names the limit"
+      (catch #t
+        (lambda ()
+          (call `(("op" . "send") ("client" . ,a) ("operation" . "too-big") ("sequence" . ,operation)
+                  ("message" . (("jsonrpc" . "2.0") ("id" . "too-big") ("method" . "session/prompt")
+                                ("params" . (("sessionId" . ,session)
+                                             ("prompt" . #((("type" . "text")
+                                                            ("text" . ,(make-string 17000000 #\x)))))))))))
+          #f)
+        (lambda (key . args) (string-contains (failure-message key args) "the limit is"))))
     (test-error "older sequence cannot be retried under a new operation ID" #t
       (call (acons "operation" "old-sequence" (alist-delete "operation" duplicate))))
     (do ((i 0 (+ i 1))) ((= i 70))
@@ -253,10 +275,10 @@
     (response b "flood")
     (test-error "slow observer gets explicit replay gap" #t (poll large-view))
     (call `(("op" . "detach") ("client" . ,large-view)))
-    (prompt b "large2" session "large")
-    (response b "large2")
-    (prompt b "large3" session "large")
-    (response b "large3")
+    (prompt b "bulk1" session "bulk")
+    (response b "bulk1")
+    (prompt b "bulk2" session "bulk")
+    (response b "bulk2")
     (define gap-view (open-client))
     (initialize gap-view)
     (send gap-view "gap-load" "session/load" `(("sessionId" . ,session)))

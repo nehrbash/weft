@@ -12,7 +12,8 @@
   #:export (agent-socket-path start-agent-service agent-request agent-bridge
             agent-command acp-command))
 
-(define maximum-frame 1048576)
+;; Matches the broker queue-limit in acp.scm.
+(define maximum-frame 33554432)
 (define (clock) (/ (get-internal-real-time) internal-time-units-per-second))
 
 (define (runtime-directory)
@@ -208,7 +209,7 @@
                  (catch #t
                    (lambda () `(("ok" . #t) ("result" . ,(route (assoc-ref envelope "request")))))
                    (lambda (key . args)
-                     `(("ok" . #f) ("error" . ,(format #f "~a: ~s" key args)))))))
+                     `(("ok" . #f) ("error" . ,(failure-message key args)))))))
             (respond (assoc-ref envelope "id") reply)))
         (lambda ()
           (with-mutex mutex
@@ -276,7 +277,7 @@
                      (error "Operation is not available through the SSH bridge"))
                    `(("ok" . #t) ("result" . ,(agent-request request))))
                  (lambda (key . args)
-                   `(("ok" . #f) ("error" . ,(format #f "~a: ~s" key args)))))))
+                   `(("ok" . #f) ("error" . ,(failure-message key args)))))))
           (write-message (current-output-port) reply))
         (loop))))
   0)
