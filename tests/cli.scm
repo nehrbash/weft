@@ -1,4 +1,4 @@
-(use-modules (weft cli) (weft daemon) (ice-9 popen) (ice-9 rdelim)
+(use-modules (weft cli) (weft daemon) (weft acp-transport) (ice-9 popen) (ice-9 rdelim)
              (ice-9 ftw) (json) (srfi srfi-64))
 
 (test-begin "cli")
@@ -158,7 +158,9 @@
                         `((session_id . ,session) (cwd . ,directory) (tool_name . "apply_patch")
                           (tool_input . ((command . ,(string-append "*** Begin Patch\n*** Update File: "
                                                                      file "\n@@\n-a\n+b\n*** End Patch\n")))))))))
-        (run (list "claim" "codex:t1" held))
+        (test-assert "unknown holder cannot acquire from CLI" (not (zero? (car (run (list "claim" "codex:t1" held))))))
+        (agent-request `(("op" . "claims-import")
+                         ("claims" . #((("path" . ,held) ("holder" . "codex:t1") ("sticky" . #t))))))
         (test-equal "Claude edit of a claimed file is denied" 2
           (car (run '("claim-hook" "claude") (edit "owner" held))))
         (test-equal "holder's own edit passes" 0

@@ -1,4 +1,4 @@
-(use-modules (weft runtime) (weft state) (srfi srfi-64))
+(use-modules (weft runtime) (weft state) (weft database) (srfi srfi-64))
 (test-begin "recovery")
 (define runner (test-runner-current))
 (define directory (mkdtemp "/tmp/weft-recovery-XXXXXX"))
@@ -82,12 +82,14 @@
   (test-equal "previous snapshot preserved" old (read-state path)))
 (chmod path #o644)
 (test-error "insecure state refused" #t (read-state path))
+(chmod path #o600)
+(database-close! path)
 (delete-file path)
 (test-equal "tagged data round trip"
   '(hello #:key #\x #t 2/3 #(1 "a"))
   (decode-data (encode-data '(hello #:key #\x #t 2/3 #(1 "a")))))
 (test-error "wire decoder refuses reader allocation syntax" #t
   (decode-data "#1@0:100000000()"))
-(rmdir directory)
+(system* "rm" "-rf" directory)
 (test-end "recovery")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

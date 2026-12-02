@@ -275,12 +275,15 @@ host process already running with the owner's account privileges.
 
 ## Recovery and advice
 
-Set `WEFT_STATE_FILE` to a file in a private directory before starting `weft daemon`.
-Snapshots are written atomically before replies. Explicit definitions, values,
+Set `WEFT_STATE_FILE` to a Turso database in a private directory before starting `weft daemon`.
+Transactions commit before replies. Explicit definitions, values,
 zones, advice, event hooks, agent session IDs and inbox messages survive restart.
 Pending turns become `interrupted`; queued events and external effects are not
 replayed. A generation change identifies a new runtime. Jobs and ordinary heap
-values are process-local.
+values are process-local. Each daemon owns its database connection; the isolated
+worker has no database access. Legacy Scheme state migrates on startup and its
+original contents remain at the `.legacy` path. Stop the old daemon before
+migration; do not run an older binary against the migrated state.
 
 ```scheme
 (saved-define! 'double '(lambda (x) (* x 2)))
@@ -304,8 +307,8 @@ or event dispatch. Save advised procedures explicitly for restart recovery.
 
 The trusted daemon owns a separate private agent socket alongside its workspace
 socket. Provider processes belong to that daemon, not to an attached editor.
-With `WEFT_STATE_FILE` set, the broker saves profiles, owning-host identity,
-conversation IDs and accepted operations beside that state file. It restores
+With `WEFT_STATE_FILE` set, the broker stores profiles, owning-host identity,
+sessions, operations and claims in the adjacent `.agents` Turso database. It restores
 provider conversations lazily on attachment; it never replays interrupted prompts.
 
 Register a profile **on the machine that will run the agent**:
@@ -462,12 +465,22 @@ the harnesses refuse edits that would collide:
 (claim-release! "codex:THREAD-ID")
 ```
 
-Holders are native session IDs. Paths are canonicalised, so symlinks and
+Hosted sessions register automatically. Holders must identify an active registered
+session; claims reference its database row and current turn. Paths are canonicalised, so symlinks and
 not-yet-created files resolve to the claimed location, and a directory claim
-covers everything below it. A holder's claims end when its turn finishes
-(Stop hook) unless made with `#:sticky #t`; every release emits
+covers everything below it. The broker releases transient claims when their turn
+finishes or is interrupted. `#:sticky #t` keeps ownership across turns until
+explicit release or session retirement. Unversioned Stop hooks cannot release a
+newer turn's claims. Every release emits
 `(topic resource-released)`, so a blocked agent can `watch!` it and `weft wait`.
 `weft claim`, `weft release` and `weft claim-check` do the same from a shell.
+Legacy claims without verified ownership remain visible as quarantined records
+and protect their paths until explicitly released; migration retries cannot
+resurrect released records.
+Direct/native sessions remain discoverable but cannot acquire claims without
+broker-owned execution. Pending wake-ups survive restart. Dispatch commits before
+external execution; an interrupted send is reported with an uncertain outcome
+and is not replayed.
 
 Configure `weft claim-hook claude` as a Claude `PreToolUse` hook for
 Edit/Write/MultiEdit/NotebookEdit and `weft claim-hook codex` as a Codex

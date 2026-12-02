@@ -124,9 +124,14 @@
                         :busy (and (fboundp 'shell-maker-busy) (shell-maker-busy))))))
             (buffer-list))))
 
-(defun weft-session-send (buffer-name prompt)
+(defun weft-session-send (target prompt)
   "Send PROMPT to an existing ACP session, preserving pending user input."
-  (let ((buffer (get-buffer buffer-name)))
+  (let ((buffer (or (get-buffer target)
+                    (seq-find (lambda (buffer)
+                                (with-current-buffer buffer
+                                  (and (derived-mode-p 'agent-shell-mode)
+                                       (equal target (map-nested-elt agent-shell--state '(:session :id))))))
+                              (buffer-list)))))
     (unless (and buffer (stringp prompt) (not (string-empty-p prompt)))
       (user-error "Expected a live session buffer and nonempty prompt"))
     (with-current-buffer buffer
@@ -137,7 +142,7 @@
       (if (shell-maker-busy)
           (agent-shell-queue-request prompt)
         (agent-shell--insert-to-shell-buffer :shell-buffer buffer :text prompt :submit t :no-focus t)))
-    (list :queued t :buffer buffer-name)))
+    (list :queued t :buffer (buffer-name buffer))))
 
 (defun weft-show-sessions ()
   "Show the interactive sessions available to session-send effects."

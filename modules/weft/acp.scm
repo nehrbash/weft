@@ -1,5 +1,7 @@
 (define-module (weft acp)
   #:use-module (weft state)
+  #:use-module (weft database)
+  #:use-module (weft ownership)
   #:use-module (weft transport)
   #:use-module (json)
   #:use-module (ice-9 threads)
@@ -12,10 +14,11 @@
   #:export (make-acp-broker acp-dispatch acp-close failure-message))
 
 (define-record-type <broker>
-  (%broker lock path owner generation profiles sessions clients operations closed)
+  (%broker lock path temporary owner generation profiles sessions clients operations closed)
   broker?
   (lock broker-lock)
   (path broker-path)
+  (temporary broker-temporary?)
   (owner broker-owner)
   (generation broker-generation)
   (profiles broker-profiles set-broker-profiles!)
@@ -95,17 +98,73 @@
 
 (define (profile-from definition)
   (%profile definition 'stopped #f '() '() '() '() 1 #f #f))
-(define (snapshot broker)
-  `((version . 1) (owner . ,(broker-owner broker))
-    (profiles . ,(map profile-definition (broker-profiles broker)))
-    (sessions . ,(map (lambda (s)
-                       `(("sessionId" . ,(session-id s))
-                         ("profile" . ,(j (profile-definition (session-profile s)) "name"))
-                         ("providerId" . ,(session-provider s))
-                         ("metadata" . ,(session-metadata s)))) (broker-sessions broker)))
-    (operations . ,(broker-operations broker))))
+(define (profile-provider profile)
+  (let ((definition (profile-definition profile)))
+    (or (j definition "provider")
+        (let ((program (basename (vector-ref (j definition "argv") 0))))
+          (cond ((equal? program "codex-acp") "codex")
+                ((equal? program "claude-agent-acp") "claude")
+                (else #f))))))
+
+(define (session-owner session)
+  (and (profile-provider (session-profile session)) (session-provider session)
+       (string-append (profile-provider (session-profile session)) ":" (session-provider session))))
+(define (session-data session)
+  `(("sessionId" . ,(session-id session))
+    ("profile" . ,(j (profile-definition (session-profile session)) "name"))
+    ("providerId" . ,(session-provider session))
+    ("metadata" . ,(session-metadata session))))
+
+(define (prune-sql table column keys)
+  (apply sql (string-append "DELETE FROM " table " WHERE " column " NOT IN ("
+                           (string-join (map (lambda (_) "?") keys) ",") ")") keys))
+
+(define (read-broker-state path)
+  (let ((saved (read-state path)))
+    (ownership-init! path)
+    (if (or (not saved) (assq 'sessions saved)) saved
+        (let ((rows (database-call path
+                      (map sql-query '("SELECT payload FROM broker_profiles"
+                                       "SELECT payload FROM sessions"
+                                       "SELECT payload FROM broker_operations")))))
+          (append saved
+            (map (lambda (key rows)
+                   (cons key (map (lambda (row) (decode-data (vector-ref row 0) 8388608)) (vector->list rows))))
+                 '(profiles sessions operations) rows))))))
+
 (define (save! broker)
-  (when (broker-path broker) (write-state! (broker-path broker) (snapshot broker))))
+  (database-call (broker-path broker)
+    (append
+      (list (state-write-sql `((version . 1) (owner . ,(broker-owner broker)))))
+      (map (lambda (profile)
+             (sql "INSERT INTO broker_profiles VALUES(?,?) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload"
+                  (j (profile-definition profile) "name") (encode-data (profile-definition profile))))
+           (broker-profiles broker))
+      (map (lambda (session)
+             (let ((profile (session-profile session)))
+               (session-upsert-sql
+                 (session-id session) (session-owner session) (profile-provider profile)
+                 (j (profile-definition profile) "name") (j (profile-definition profile) "cwd")
+                 (let ((title (or (j (session-metadata session) "title") (session-id session))))
+                   (substring title 0 (min (string-length title) 4096)))
+                 (cond ((session-prompt session) "active") ((session-loaded? session) "idle") (else "retained"))
+                 (session-prompt session) (broker-generation broker)
+                 (encode-data (if (broker-temporary? broker)
+                                  (put (session-data session) "metadata" '())
+                                  (session-data session))) (session-provider session))))
+           (broker-sessions broker))
+      (session-cleanup-sql)
+      (map (lambda (entry)
+             (sql "INSERT INTO broker_operations VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload"
+                  (car entry) (encode-data entry))) (broker-operations broker))
+      (list (apply sql
+                   (string-append "INSERT INTO ownership_events(holder,path) SELECT COALESCE(s.owner,s.id),c.path FROM claims c JOIN sessions s ON c.session=s.id WHERE s.id NOT IN ("
+                                  (string-join (map (lambda (_) "?") (broker-sessions broker)) ",") ")")
+                   (map session-id (broker-sessions broker)))
+            (prune-sql "sessions" "id" (map session-id (broker-sessions broker)))
+            (prune-sql "broker_profiles" "name" (map (lambda (profile) (j (profile-definition profile) "name")) (broker-profiles broker)))
+            (prune-sql "broker_operations" "id" (map car (broker-operations broker)))))
+    #:transaction? #t))
 
 (define (find-profile broker name)
   (or (find (lambda (p) (equal? name (j (profile-definition p) "name")))
@@ -120,8 +179,9 @@
 
 (define (make-acp-broker state-file)
   "Restore hosted session identities without executing interrupted work."
-  (let* ((saved (and state-file (read-state state-file)))
-         (broker (%broker (make-mutex) state-file
+  (let* ((path (or state-file (string-append (mkdtemp "/tmp/weft-broker-XXXXXX") "/state.db")))
+         (saved (read-broker-state path))
+         (broker (%broker (make-mutex) path (not state-file)
                           (or (and saved (assq-ref saved 'owner)) (identity))
                           (identity) '() '() '() '() #f)))
     (when saved
@@ -529,9 +589,26 @@
     ("cwd" . ,(j (profile-definition (session-profile session)) "cwd"))
     ("title" . ,(or (j (session-metadata session) "title") (session-id session)))
     ("busy" . ,(and (session-prompt session) #t))
+    ("provider" . ,(or (profile-provider (session-profile session)) 'null))
+    ("ownerId" . ,(or (session-owner session) (session-id session)))
+    ("status" . ,(cond ((session-prompt session) "active") ((session-loaded? session) "idle") (else "retained")))
     ,@(if (session-provider session)
           `(("providerSessionId" . ,(session-provider session)))
           '())))
+
+(define (registered-sessions broker profile)
+  (let ((rows (car (database-call (broker-path broker)
+                     (list (sql-query "SELECT id,owner,provider,profile,cwd,title,status,native FROM sessions WHERE ? IS NULL OR profile=?"
+                                      (or profile 'null) (or profile 'null)))))))
+    (list->vector
+      (map (lambda (row)
+               `(("sessionId" . ,(vector-ref row 0))
+                 ("ownerId" . ,(if (eq? 'null (vector-ref row 1)) (vector-ref row 0) (vector-ref row 1)))
+                 ("provider" . ,(vector-ref row 2)) ("profile" . ,(vector-ref row 3))
+                 ("cwd" . ,(vector-ref row 4)) ("title" . ,(vector-ref row 5))
+                 ("status" . ,(vector-ref row 6)) ("busy" . ,(equal? "active" (vector-ref row 6)))
+                 ("providerSessionId" . ,(vector-ref row 7))))
+           (vector->list rows)))))
 
 (define (load-session! broker client message operation)
   (when (client-busy? client) (error "Current session is busy"))
@@ -646,6 +723,7 @@
                               (when (and (not (eq? other client)) (client-observe? other))
                                 (emit! other update))) (session-clients broker session))))
               (vector->list (j params "prompt")))))
+         (when (equal? method "session/prompt") (save! broker))
          (forward! profile client (put message "params" (put params "sessionId" (session-provider session)))
                    operation session)
          (unless id (operation-complete! broker operation))))
@@ -705,6 +783,8 @@
         (environment (or (j request "environment") #()))
         (inherit (if (assoc "inheritEnvironment" request) (j request "inheritEnvironment") #t)))
     (unless (boolean? inherit) (error "Expected inheritEnvironment boolean"))
+    (when (and (j request "provider") (not (member (j request "provider") '("codex" "claude"))))
+      (error "Expected codex or claude provider"))
     (unless (and (name? name) (vector? argv) (> (vector-length argv) 0)
                  (<= (vector-length argv) 128) (every text? (vector->list argv))
                  (< (apply + (map string-length (vector->list argv))) 32768)
@@ -718,6 +798,7 @@
                  (< (apply + (map string-length (vector->list environment))) 65536))
       (error "Expected bounded environment NAME=VALUE strings"))
     `(("name" . ,name) ("argv" . ,argv) ("cwd" . ,(canonicalize-path cwd)) ("mcpServers" . ,mcp)
+      ,@(if (j request "provider") `(("provider" . ,(j request "provider"))) '())
       ,@(if (zero? (vector-length environment)) '() `(("environment" . ,environment)))
       ,@(if inherit '() '(("inheritEnvironment" . #f))))))
 
@@ -742,6 +823,23 @@
     (expire! broker)
     (let ((op (j request "op")))
       (cond
+        ((equal? op "claims")
+         `(("claims" . ,(list->vector (claims-list (broker-path broker))))))
+        ((equal? op "claim")
+         `(("paths" . ,(list->vector
+           (claims-acquire! (broker-path broker) (j request "holder")
+                            (vector->list (j request "paths")) (eq? #t (j request "sticky")))))))
+        ((equal? op "claim-release")
+         `(("paths" . ,(list->vector
+           (claims-release! (broker-path broker) (j request "holder")
+                            (and (j request "paths") (vector->list (j request "paths"))))))))
+        ((equal? op "claims-import")
+         (claims-import! (broker-path broker) (vector->list (j request "claims")))
+         '(("imported" . #t)))
+        ((equal? op "ownership-events")
+         (let ((rows (car (database-call (broker-path broker)
+                            (list (sql-query "SELECT id,holder,path FROM ownership_events WHERE id>? ORDER BY id LIMIT 128" (or (j request "after") 0)))))))
+           `(("events" . ,rows))))
         ((equal? op "profile-put")
          (let* ((definition (validate-profile request)) (name (j definition "name"))
                 (old (find (lambda (p) (equal? name (j (profile-definition p) "name"))) (broker-profiles broker))))
@@ -780,16 +878,17 @@
            '(("forgotten" . #t))))
         ((equal? op "sessions")
          `(("owner" . ,(broker-owner broker))
-           ("sessions" . ,(list->vector
-                            (map session-row (filter
-                              (lambda (s) (or (not (j request "profile"))
-                                (equal? (j request "profile") (j (profile-definition (session-profile s)) "name"))))
-                              (broker-sessions broker)))))))
+           ("sessions" . ,(registered-sessions broker (j request "profile")))))
         ((equal? op "import")
          (let* ((profile (find-profile broker (j request "profile"))) (provider (j request "sessionId"))
-                (old (find (lambda (s) (and (eq? profile (session-profile s))
+                (old (find (lambda (s) (and (or (eq? profile (session-profile s))
+                                               (and (profile-provider profile)
+                                                    (equal? (profile-provider profile)
+                                                            (profile-provider (session-profile s)))))
                                            (equal? provider (session-provider s)))) (broker-sessions broker))))
            (unless (and (text? provider) (<= (string-length provider) 256)) (error "Invalid provider session ID"))
+           (when (and old (not (eq? profile (session-profile old))))
+             (error "Provider session already belongs to another profile" (session-id old)))
            (if old `(("sessionId" . ,(session-id old)))
                (let ((session (%session (string-append (broker-owner broker) ":" (identity)) profile provider
                                         '() #f '() 0 #f #f #f #f)))
@@ -845,4 +944,10 @@
             (broker-profiles broker))
   (for-each (lambda (profile)
               (when (profile-thread profile) (join-thread (profile-thread profile))))
-            (broker-profiles broker)))
+            (broker-profiles broker))
+  (database-close! (broker-path broker))
+  (when (broker-temporary? broker)
+    (for-each (lambda (suffix)
+                (let ((path (string-append (broker-path broker) suffix)))
+                  (when (file-exists? path) (delete-file path)))) '("" "-wal" "-shm"))
+    (rmdir (dirname (broker-path broker)))))

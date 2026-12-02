@@ -52,7 +52,20 @@
                         ("path" . ,path) ("status" . (("type" . "active")))))))
         (else (error "Unexpected mutating request" method))))
 (define (connect f) (when offline? (error "offline")) (f rpc))
-(define inspector (make-session-inspector #:claude-home home #:proc proc #:connect connect))
+(define inspector (make-session-inspector #:claude-home home #:proc proc #:connect connect #:hosted (lambda () '())))
+(define hosted-inspector
+  (make-session-inspector #:claude-home home #:proc proc
+    #:connect (lambda (_) (error "No app-server socket"))
+    #:hosted (lambda ()
+               '((("provider" . "codex") ("ownerId" . "codex:hosted")
+                  ("sessionId" . "host:session") ("title" . "Hosted")
+                  ("cwd" . "/test") ("status" . "active"))))))
+(test-equal "hosted lookup works without app-server discovery" '((id . "codex:hosted") (delivery . weft-session-send) (hosted-id . "host:session"))
+  (assq-ref (session-ref "codex:hosted" #:inspector hosted-inspector
+                         #:fields '(id delivery hosted-id)) 'session))
+(test-equal "failed native discovery preserves active hosted sessions" '(((id . "codex:hosted") (status . active)))
+  (assq-ref (session-list #:provider 'codex #:status 'active #:inspector hosted-inspector
+                          #:fields '(id status)) 'sessions))
 (define (inspect . options) (apply session-list #:inspector inspector options))
 (define (detail . options)
   (assq-ref (apply session-ref "claude:fixture" #:inspector inspector options) 'session))
@@ -172,7 +185,7 @@
   (session-changes (assq-ref removed 'cursor) #:fields '(id) #:inspector inspector))
 (test-error "new inspector rejects foreign cursor" #t
   (session-changes (assq-ref removed 'cursor) #:provider 'codex #:fields '(id status)
-    #:inspector (make-session-inspector #:claude-home home #:proc proc #:connect connect)))
+    #:inspector (make-session-inspector #:claude-home home #:proc proc #:connect connect #:hosted (lambda () '()))))
 (do ((i 0 (+ i 1))) ((= i 33)) (changes #f))
 (test-error "old cursor expires explicitly" #t (changes (assq-ref baseline 'cursor)))
 

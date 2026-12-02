@@ -51,6 +51,23 @@
 (define (method-count method)
   (count (lambda (request) (equal? method (get request "method"))) (requests)))
 
+(let ((isolated (make-acp-broker #f)))
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (for-each (lambda (name)
+                  (acp-dispatch isolated `(("op" . "profile-put") ("name" . ,name)
+                                           ("cwd" . ,directory) ("argv" . #("true"))
+                                           ("provider" . "codex")))) '("first" "second"))
+      (acp-dispatch isolated '(("op" . "import") ("profile" . "first") ("sessionId" . "same")))
+      (test-error "native owner cannot be imported into another profile" #t
+        (acp-dispatch isolated '(("op" . "import") ("profile" . "second") ("sessionId" . "same"))))
+      (test-equal "rejected duplicate does not poison subsequent commits" 2
+        (begin
+          (acp-dispatch isolated '(("op" . "import") ("profile" . "second") ("sessionId" . "different")))
+          (vector-length (get (acp-dispatch isolated '(("op" . "sessions"))) "sessions")))))
+    (lambda () (acp-close isolated))))
+
 (let* ((isolated (make-acp-broker #f))
        (module (resolve-module '(weft acp)))
        (set-metadata (eval '(lambda (session metadata) (set-session-metadata! session metadata)) module))
@@ -114,6 +131,7 @@
   (lambda () #t)
   (lambda ()
     (call `(("op" . "profile-put") ("name" . "fixture") ("cwd" . ,directory)
+            ("provider" . "codex")
             ("environment" . #("WEFT_TEST_ENV=profile-value"))
             ("argv" . #("guile" "--no-auto-compile" ,fixture))))
     (test-error "environment rejects entries without names" #t
@@ -181,6 +199,11 @@
     (test-assert "second view attaches to same process" (get (response b "load") "result"))
     (test-equal "one initialized provider serves both views" 1 (method-count "initialize"))
     (prompt a "first" session "wait")
+    (test-equal "session is registered before its first claim" "codex:fixture-1"
+      (get (car (vector->list (get (call '(("op" . "sessions"))) "sessions"))) "ownerId"))
+    (call `(("op" . "claim") ("holder" . "codex:fixture-1") ("paths" . #(,(string-append directory "/claimed")))))
+    (test-error "unregistered agent cannot claim" #t
+      (call `(("op" . "claim") ("holder" . "codex:missing") ("paths" . #(,(string-append directory "/unknown"))))))
     (define busy-view (open-client))
     (initialize busy-view)
     (send busy-view "busy-load" "session/load" `(("sessionId" . ,session)))
@@ -190,6 +213,8 @@
     (test-assert "concurrent prompt is rejected" (get (find (lambda (m) (equal? "collision" (get m "id"))) contention) "error"))
     (test-equal "prompt rejection precedes queued foreign push" "collision" (get (car contention) "id"))
     (test-assert "first prompt completes" (get (response a "first") "result"))
+    (test-equal "broker completion releases claims without a stop hook" #()
+      (get (call '(("op" . "claims"))) "claims"))
     (define seen (await b (lambda (messages)
                            (any (lambda (message)
                                   (equal? "session_push_end" (get (or (get (get message "params") "update") '()) "sessionUpdate"))) messages))))

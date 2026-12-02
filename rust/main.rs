@@ -1,3 +1,4 @@
+mod database;
 mod frame;
 mod process;
 mod socket;
@@ -10,6 +11,7 @@ use std::{io, time::Duration};
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("database") if args.len() == 2 => database::run(&args[1]).await,
         Some("serve") if args.len() == 4 => {
             match (args[2].parse::<usize>(), args[3].parse::<usize>()) {
                 (Ok(clients), Ok(dispatch))

@@ -1,5 +1,6 @@
 (define-module (weft discovery)
   #:use-module (weft sessions)
+  #:use-module (weft acp-transport)
   #:use-module (weft transcripts)
   #:use-module (json)
   #:use-module (ice-9 ftw)
@@ -31,7 +32,7 @@
   (snapshots inspector-snapshots set-inspector-snapshots!))
 
 (define %diagnostics (make-parameter #f))
-(define %fields '(id provider source pid tty thread delivery name cwd status updated-at note
+(define %fields '(id provider source pid tty thread delivery hosted-id host name cwd status updated-at note
                     request reply request-at reply-at turn association transcript))
 (define %overview '(id provider status name cwd request))
 (define %detail '(id provider source status cwd tty delivery request reply request-at reply-at
@@ -199,11 +200,37 @@
   (make-provider 'process
     (lambda () (filter-map lookup (filter string->number (entries proc)))) lookup))
 
+(define (hosted-provider adapter hosted)
+  (define (rows)
+    (filter-map
+      (lambda (row)
+        (let ((provider (assoc-ref row "provider")) (id (assoc-ref row "ownerId")))
+          (and (equal? provider (symbol->string (provider-name adapter))) (string? id)
+               (make-session id (provider-name adapter) 'weft-broker #f
+                 `((name . ,(assoc-ref row "title")) (cwd . ,(assoc-ref row "cwd"))
+                   (status . ,(string->symbol (assoc-ref row "status")))
+                   (hosted-id . ,(assoc-ref row "sessionId"))
+                   (host . ,(car (string-split (assoc-ref row "sessionId") #\:)))
+                   (delivery . weft-session-send))))))
+      (or (guarded (provider-name adapter) 'hosted-discovery #f hosted) '())))
+  (make-provider (provider-name adapter)
+    (lambda ()
+      (let* ((hosted (rows))
+             (native (or (guarded (provider-name adapter) 'native-discovery #f (provider-scan adapter)) '())))
+        (append hosted (remove (lambda (row) (any (lambda (h) (equal? (session-id row) (session-id h))) hosted)) native))))
+    (lambda (id)
+      (or (find (lambda (row) (equal? (session-id row) (string-append (symbol->string (provider-name adapter)) ":" id))) (rows))
+          ((provider-lookup adapter) id)))))
+
+(define (broker-sessions)
+  (vector->list (assoc-ref (agent-request '(("op" . "sessions"))) "sessions")))
+
 (define* (make-session-inspector #:key
           (claude-home (or (getenv "CLAUDE_CONFIG_DIR") (string-append (getenv "HOME") "/.claude")))
-          (proc "/proc") (connect call-with-codex))
+          (proc "/proc") (connect call-with-codex) (hosted broker-sessions))
   "Own provider adapters, transcript caches and bounded change history."
-  (%make-inspector (list (claude-provider claude-home proc) (codex-provider connect proc) (process-provider proc))
+  (%make-inspector (list (hosted-provider (claude-provider claude-home proc) hosted)
+                        (hosted-provider (codex-provider connect proc) hosted) (process-provider proc))
     (make-transcript-cache) (format #f "~a-~a-~a" (getpid) (gettimeofday) (gensym)) 0 '()))
 
 (define %default-inspector (delay (make-session-inspector)))
@@ -225,9 +252,9 @@
 (define (describe inspector session fields)
   (let* ((id (session-id session)) (provider (session-provider session))
          (activity (and (any (lambda (field) (memq field %activity)) fields)
-                        (or (guarded provider 'transcript id
+                        (or (and (session-path session) (guarded provider 'transcript id
                               (lambda () (transcript-read (inspector-transcripts inspector) (session-path session)
-                                (lambda (kind message) (diagnose provider 'transcript id kind message)))))
+                                (lambda (kind message) (diagnose provider 'transcript id kind message))))))
                             '((transcript . unavailable)))))
          (row (append `((id . ,id) (provider . ,provider) (source . ,(session-source session)))
                       (session-attributes session) (or activity '()))))

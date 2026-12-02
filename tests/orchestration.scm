@@ -1,4 +1,4 @@
-(use-modules (weft orchestration) (weft jobs) (srfi srfi-64))
+(use-modules (weft orchestration) (weft jobs) (weft acp) (srfi srfi-64))
 
 (test-begin "orchestration")
 (define manager (make-job-manager))
@@ -208,6 +208,18 @@
   (call 'turn-finished! 'claude "claude:worker" "first")
   (call 'turn-finished! 'claude "claude:worker" "second")
   (test-equal "notices for one target coalesce into one push" 1 (length (call 'delivery-list)))
+  (let* ((module (make-module))
+         (restored (make-orchestration (make-job-manager) module))
+         (saved (orchestration-snapshot state)))
+    (orchestration-restore! restored saved)
+    (install-orchestration-bindings! restored)
+    (test-equal "pending wake-up survives restart" (call 'delivery-list)
+      ((module-ref module 'delivery-list)))
+    (set-cdr! (assq 'job (car (assq-ref saved 'deliveries))) 'dispatching)
+    (orchestration-restore! restored saved)
+    (test-equal "ambiguous dispatch is never replayed" '() ((module-ref module 'delivery-list)))
+    (test-assert "ambiguous dispatch is reported to owner"
+      (string-contains (assq-ref (car (last-pair ((module-ref module 'owner-messages)))) 'text) "outcome is unknown")))
   (settle-deliveries)
   (test-equal "push targets the watcher's thread" "codex:lead" (car (car pushes)))
   (test-assert "push prompt names the notice cursor"
@@ -243,6 +255,20 @@
 (call-with-output-file (string-append claim-root "/docs/plan.org") (lambda (port) (display "x" port)))
 (symlink (string-append claim-root "/docs") (string-append claim-root "/alias"))
 (define plan (string-append claim-root "/docs/plan.org"))
+(define claim-broker (make-acp-broker #f))
+(define broker-module (resolve-module '(weft acp)))
+(define claim-sessions
+  (map (lambda (provider native)
+         (acp-dispatch claim-broker `(("op" . "profile-put") ("name" . ,provider) ("provider" . ,provider)
+                                     ("argv" . #("true")) ("cwd" . ,claim-root)))
+         (let* ((reply (acp-dispatch claim-broker `(("op" . "import") ("profile" . ,provider) ("sessionId" . ,native))))
+                (session ((module-ref broker-module 'find-session) claim-broker (assoc-ref reply "sessionId"))))
+           ((eval '(lambda (s) (set-session-prompt! s "turn-1")) broker-module) session)
+           session))
+       '("codex" "claude") '("lead" "owner")))
+((module-ref broker-module 'save!) claim-broker)
+(ownership-request (lambda (request) (acp-dispatch claim-broker request)))
+(test-error "unknown owners cannot claim" #t (call 'claim! "codex:unknown" (list plan)))
 (call 'claim! "codex:lead" (list (string-append claim-root "/docs")))
 (test-equal "directory claim covers files inside it" "codex:lead"
   (call 'claim-check "claude:owner" plan))
@@ -256,6 +282,11 @@
 (call 'claim! "claude:owner" (list (string-append claim-root "/notes.org")) #:sticky #t)
 (call 'watch! 'claims-waiter '(topic resource-released))
 (call 'turn-finished! 'codex "codex:lead" "done")
+(test-equal "unversioned stop hook cannot release a live broker turn" "codex:lead"
+  (call 'claim-check "claude:owner" plan))
+((module-ref broker-module 'finish-turn!) claim-broker (car claim-sessions))
+((module-ref broker-module 'save!) claim-broker)
+(orchestration-tick! state)
 (test-equal "holder's turn end releases transient claims" #f (call 'claim-check "claude:owner" plan))
 (test-assert "release wakes topic watchers"
   (string-contains (assq-ref (car (last-pair (call 'notice-inbox 'claims-waiter))) 'text) "codex:lead"))
@@ -270,6 +301,7 @@
 (test-equal "explicit release frees a sticky claim" (list (string-append claim-root "/notes.org"))
   (call 'claim-release! "claude:owner"))
 (call 'unwatch! 'claims-waiter)
+(acp-close claim-broker)
 
 (define other-manager (make-job-manager))
 (define other-module (make-module))

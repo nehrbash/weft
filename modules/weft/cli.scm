@@ -279,6 +279,15 @@
     (("codex-send" thread prompt)
      (display (scm->json-string (call-with-codex (lambda (rpc) (codex-send rpc thread prompt)))))
      (newline) 0)
+    (("session-send" target prompt)
+     (let* ((rows (vector->list (assoc-ref (agent-request '(("op" . "sessions"))) "sessions")))
+            (hosted (find (lambda (row) (or (equal? target (assoc-ref row "ownerId"))
+                                            (equal? target (assoc-ref row "sessionId")))) rows)))
+       (if (and (not hosted) (string-prefix? "codex:" target))
+           (begin (display (scm->json-string (call-with-codex (lambda (rpc) (codex-send rpc (substring target 6) prompt))))) 0)
+           (status:exit-val (system* "emacsclient" "--eval"
+                             (format #f "(weft-session-send ~s ~s)"
+                                     (if hosted (assoc-ref hosted "sessionId") target) prompt))))))
     (("codex-list")
      (display (scm->json-string (call-with-codex codex-list))) (newline) 0)
     (("owner" "archive" id) (owner 'archive (list (string->number id))))

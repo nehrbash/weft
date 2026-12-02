@@ -85,6 +85,7 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
              (program (or (executable-find command) (error "Cannot find agent: %s" command)))
              (definition
 			  `((argv . ,(vconcat (cons program (map-elt client :command-params))))
+                (provider . ,(if (equal weft-agent--agent "codex") "codex" "claude"))
                 (cwd . ,(directory-file-name (file-truename default-directory)))
                 (mcpServers . ,(or (agent-shell--mcp-servers) []))
                 (environment . ,(weft-agent--environment (map-elt client :environment-variables)))

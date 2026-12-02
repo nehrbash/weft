@@ -118,6 +118,6 @@
   stop!)
 (for-each (lambda (name) (delete-file (string-append directory "/" name)))
           '("state.scm" "token" "room.sock.lock"))
-(rmdir directory)
+(system* "rm" "-rf" directory)
 (test-end "isolated")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

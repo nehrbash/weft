@@ -1,6 +1,8 @@
 (define-module (weft orchestration)
   #:use-module (weft jobs)
   #:use-module (weft agents)
+  #:use-module (weft acp-transport)
+  #:use-module ((weft ownership) #:select (canonical-path))
   #:use-module (ice-9 sandbox)
   #:use-module (ice-9 copy-tree)
   #:use-module (srfi srfi-1)
@@ -8,11 +10,13 @@
   #:export (make-orchestration install-orchestration-bindings!
             orchestration-tick! orchestration-close!
             orchestration-snapshot orchestration-restore!
-            delivery-argv delivery-interval))
+            delivery-argv delivery-interval ownership-request))
+
+(define ownership-request (make-parameter agent-request))
 
 (define-record-type <orchestration>
   (%make-orchestration manager module next agents turns events seen hooks messages
-                       notifications notifier commands watches notices deliveries pushed claims closed?)
+                       notifications notifier commands watches notices deliveries pushed claims ownership-cursor checkpoint closed?)
   orchestration?
   (manager manager)
   (module workspace-module)
@@ -31,10 +35,12 @@
   (deliveries deliveries set-deliveries!)
   (pushed pushed set-pushed!)
   (claims claims set-claims!)
+  (ownership-cursor ownership-cursor set-ownership-cursor!)
+  (checkpoint delivery-checkpoint)
   (closed? closed? set-closed!))
 
-(define (make-orchestration manager module)
-  (%make-orchestration manager module 1 '() '() '() '() '() '() '() #f '() '() '() '() '() '() #f))
+(define* (make-orchestration manager module #:key (checkpoint (lambda () #t)))
+  (%make-orchestration manager module 1 '() '() '() '() '() '() '() #f '() '() '() '() '() '() 0 checkpoint #f))
 
 (define (fresh-id! state)
   (let ((id (next-id state))) (set-next-id! state (+ id 1)) id))
@@ -127,9 +133,7 @@
 (define delivery-argv
   (make-parameter
     (lambda (target prompt)
-      (if (string-prefix? "codex:" target)
-          (list "weft" "codex-send" (substring target 6) prompt)
-          (list "emacsclient" "--eval" (format #f "(weft-session-send ~s ~s)" target prompt))))))
+      (list "weft" "session-send" target prompt))))
 
 (define* (watch! state subscriber target #:key deliver)
   (ensure-open state)
@@ -214,6 +218,8 @@
                    (or (not last) (>= (- (current-time) (car last)) (delivery-interval))))
           (catch #t
             (lambda ()
+              (set-cdr! (assq 'job entry) 'dispatching)
+              ((delivery-checkpoint state))
               (set-field! entry 'job
                 (assq-ref (job-start (manager state) ((delivery-argv) target (delivery-prompt entry))
                                      #:output-limit 65536) 'id))
@@ -234,20 +240,8 @@
                                      (> (assq-ref notice 'id) after)))
                               (notices state)))))
 
-(define (canonical-path path)
-  "Resolve PATH's existing prefix so aliases of one file compare equal."
-  (unless (and (string? path) (string-prefix? "/" path))
-    (error "Expected an absolute path" path))
-  (let loop ((head path) (tail '()))
-    (cond ((file-exists? head)
-           (let ((root (canonicalize-path head)))
-             (if (null? tail) root
-                 (string-append (if (string=? root "/") "" root) "/" (string-join tail "/")))))
-          ((string=? head "/") path)
-          (else (loop (dirname head) (cons (basename head) tail))))))
-
 (define (covers? outer inner)
-  (or (string=? outer inner) (string-prefix? (string-append outer "/") inner)))
+  (or (string=? outer "/") (string=? outer inner) (string-prefix? (string-append outer "/") inner)))
 
 (define (valid-holder? holder)
   (and (string? holder) (<= 3 (string-length holder) 256) (string-index holder #\:)))
@@ -256,8 +250,25 @@
   (find (lambda (claim)
           (let ((other (assq-ref claim 'path)))
             (and (not (equal? holder (assq-ref claim 'holder)))
+                 (not (equal? holder (assq-ref claim 'session)))
                  (or (covers? other path) (covers? path other)))))
-        (claims state)))
+        (current-claims state)))
+
+(define (claim-request state request)
+  (when (pair? (claims state))
+    ((ownership-request)
+      `(("op" . "claims-import")
+        ("claims" . ,(list->vector
+                       (map (lambda (claim)
+                              (map (lambda (entry) (cons (symbol->string (car entry)) (cdr entry))) claim))
+                            (claims state))))))
+    (set-claims! state '()))
+  ((ownership-request) request))
+
+(define (current-claims state)
+  (map (lambda (claim)
+         (map (lambda (entry) (cons (string->symbol (car entry)) (cdr entry))) claim))
+       (vector->list (assoc-ref (claim-request state '(("op" . "claims"))) "claims"))))
 
 (define (claim-check state holder path)
   (let ((conflict (claim-conflict state holder (canonical-path path))))
@@ -268,39 +279,17 @@
   (unless (and (valid-holder? holder) (list? paths) (<= 1 (length paths) 64))
     (error "Expected a session ID holder (provider:id) and 1..64 absolute paths"))
   (let ((wanted (delete-duplicates (map canonical-path paths))))
-    (for-each (lambda (path)
-                (let ((conflict (claim-conflict state holder path)))
-                  (when conflict
-                    (error (format #f "~a is claimed by ~a" path (assq-ref conflict 'holder))))))
-              wanted)
-    (let ((fresh (filter (lambda (path)
-                           (not (find (lambda (claim) (and (equal? holder (assq-ref claim 'holder))
-                                                            (equal? path (assq-ref claim 'path))))
-                                      (claims state))))
-                         wanted)))
-      (when (> (+ (length fresh) (length (claims state))) 256) (error "Claim limit reached"))
-      (set-claims! state (append (claims state)
-                                 (map (lambda (path) `((path . ,path) (holder . ,holder) (sticky . ,(and sticky? #t))))
-                                      fresh)))
-      wanted)))
+    (claim-request state `(("op" . "claim") ("holder" . ,holder)
+                           ("paths" . ,(list->vector wanted)) ("sticky" . ,(and sticky? #t))))
+    wanted))
 
 (define* (claim-release! state holder #:optional paths #:key (only-transient? #f))
-  (let* ((wanted (and paths (map canonical-path paths)))
-         (released (filter (lambda (claim)
-                             (and (equal? holder (assq-ref claim 'holder))
-                                  (or (not wanted) (member (assq-ref claim 'path) wanted))
-                                  (not (and only-transient? (assq-ref claim 'sticky)))))
-                           (claims state))))
-    (unless (null? released)
-      (set-claims! state (remove (lambda (claim) (memq claim released)) (claims state)))
-      (catch #t
-        (lambda ()
-          (event-emit! state 'resource-released
-                       `((kind . path) (holder . ,holder)
-                         (paths . ,(map (lambda (claim) (assq-ref claim 'path)) released)))
-                       #:source 'weft))
-        (lambda _ #f)))
-    (map (lambda (claim) (assq-ref claim 'path)) released)))
+  (unless only-transient?
+    (vector->list
+      (assoc-ref (claim-request state
+                   `(("op" . "claim-release") ("holder" . ,holder)
+                     ,@(if paths `(("paths" . ,(list->vector (map canonical-path paths)))) '())))
+                 "paths"))))
 
 (define (turn-finished! state provider session text)
   (ensure-open state)
@@ -315,7 +304,6 @@
       (set-pushed! state (acons session (list (car mark) #f) (alist-delete session (pushed state)))))
     (notify-watchers! state (cons `(provider ,provider) (if session `((session ,session)) '()))
                       'turn-finished (or session provider) text #:deliver? (not reply?))
-    (when session (claim-release! state session #:only-transient? #t))
     id))
 
 (define (finish! state turn status text error)
@@ -454,9 +442,25 @@
       (finish! state turn 'failed #f
                (bounded (format #f "Provider start failed: ~s ~s" key args) 4096)))))
 
+(define (ownership-tick! state)
+  (when (any (lambda (watch) (equal? (cadr watch) '(topic resource-released))) (watches state))
+    (catch #t
+      (lambda ()
+        (let ((events (assoc-ref (claim-request state
+                                  `(("op" . "ownership-events") ("after" . ,(ownership-cursor state)))) "events")))
+          (for-each
+            (lambda (event)
+              (event-emit! state 'resource-released
+                           `((kind . path) (holder . ,(vector-ref event 1)) (paths . (,(vector-ref event 2))))
+                           #:source 'weft)
+              (set-ownership-cursor! state (vector-ref event 0)))
+            (vector->list events))))
+      (lambda _ #f))))
+
 (define (orchestration-tick! state)
   "Dispatch a bounded batch on the serialized workspace executor."
   (unless (closed? state)
+    (ownership-tick! state)
     (for-each (lambda (entry)
                 (when (memq (assq-ref (cdr entry) 'state) '(running cancelling))
                   (collect-turn! state (cdr entry))))
@@ -509,7 +513,9 @@
                (turns . ,(turns state)) (seen . ,(seen state))
                (messages . ,(messages state)) (hooks . ,(hooks state))
                (commands . ,(commands state)) (watches . ,(watches state))
-               (notices . ,(notices state)) (claims . ,(claims state)))))
+               (notices . ,(notices state)) (claims . ,(claims state))
+               (ownership-cursor . ,(ownership-cursor state))
+               (deliveries . ,(deliveries state)) (pushed . ,(pushed state)))))
 
 (define (orchestration-restore! state snapshot)
   (set-next-id! state (assq-ref snapshot 'next))
@@ -522,6 +528,18 @@
   (set-watches! state (or (assq-ref snapshot 'watches) '()))
   (set-notices! state (or (assq-ref snapshot 'notices) '()))
   (set-claims! state (or (assq-ref snapshot 'claims) '()))
+  (set-ownership-cursor! state (or (assq-ref snapshot 'ownership-cursor) 0))
+  (set-pushed! state (or (assq-ref snapshot 'pushed) '()))
+  (set-deliveries! state
+    (filter (lambda (entry)
+              (if (assq-ref entry 'job)
+                  (begin
+                    (owner-post! state
+                      (format #f "Delivery to ~a was interrupted; its outcome is unknown and it was not replayed."
+                              (assq-ref entry 'target)) #:from 'weft)
+                    #f)
+                  #t))
+            (or (assq-ref snapshot 'deliveries) '())))
   (for-each
     (lambda (entry)
       (when (active? (cdr entry))
@@ -552,7 +570,7 @@
   (bind 'claim! (lambda* (holder paths #:key sticky) (claim! state holder paths #:sticky? sticky)))
   (bind 'claim-release! (lambda* (holder #:optional paths) (claim-release! state holder paths)))
   (bind 'claim-check (lambda (holder path) (claim-check state holder path)))
-  (bind 'claim-list (lambda () (copy-tree (claims state))))
+  (bind 'claim-list (lambda () (current-claims state)))
   (bind 'unwatch! (lambda* (subscriber #:optional target) (unwatch! state subscriber target)))
   (bind 'watch-list (lambda () (copy-tree (reverse (watches state)))))
   (bind 'notice-inbox (lambda* (subscriber #:optional (after 0))

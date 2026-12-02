@@ -11,3 +11,4 @@ path = "rust/main.rs"
 libc = "0.2"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+turso = { version = "=0.8.4", default-features = false }

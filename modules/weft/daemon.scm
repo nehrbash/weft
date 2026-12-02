@@ -2,6 +2,7 @@
   #:use-module (weft runtime)
   #:use-module (weft transport)
   #:use-module (weft acp-transport)
+  #:use-module (weft state)
   #:use-module (srfi srfi-1)
   #:export (serve-workspace remote-evaluate))
 
@@ -36,6 +37,9 @@
           (set! stop-agents
                 (start-agent-service (agent-socket-path path)
                                      (and state-file (string-append state-file ".agents"))
+                                     #:legacy-claims
+                                     (or (and state-file
+                                              (assq-ref (assq-ref (read-state state-file) 'orchestration) 'claims)) '())
                                      #:on-failure (lambda (detail)
                                                     (set! failure detail)
                                                     (set! stopping? #t)))))

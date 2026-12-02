@@ -79,14 +79,14 @@
         '((authority . "Trusted local-user REPL. It is not protected by the isolated workspace's approval gate.")
           (tools . "(tool-define! 'name \"description\" procedure #:properties '((arg (type . \"string\") (description . \"...\"))) #:required '(arg)) exposes PROCEDURE as a typed MCP tool beside evaluate. Types: string, integer, number, boolean; a string may add (enum . #(\"a\" \"b\")). Arguments pass positionally in property order; trailing absent ones are dropped. tool-list and tool-remove! inspect and remove; tool-call invokes one as MCP would. Tools are not snapshotted: define them from the initializer.")
           (jobs . "job-start takes argv with optional cwd, stdin and output-limit. job-status/job-list inspect; job-wait waits up to 10 seconds; job-cancel stops; job-forget removes completed jobs.")
-          (sessions . "(session-list #:status 'active #:fields '(id cwd request)) returns sessions and warnings. Optional #:provider selects claude, codex or process. (session-ref ID #:fields '(status request reply association)) returns session and warnings. (session-changes [CURSOR] #:fields '(id status request)) returns changed, removed, cursor and warnings; reuse the same options, omit an expired cursor for a fresh baseline. Cursors retain 32 snapshots per workspace and expire on restart. Metadata-only fields skip transcripts; transcript reads are incremental and bounded. Status is native metadata, excerpts are not task summaries; association is turn, sequence, pending, unpaired or unknown. Failed providers never imply removals. These trusted read-only functions never start turns. Fields tty and pid locate a session's terminal; delivery says how Weft reaches it (codex-send or watch-wait). A Codex terminal started with `codex resume ID` reports thread; other process identities are unresolved and may overlap native threads. agent-list separately lists Weft registrations.")
+          (sessions . "(session-list #:status 'active #:fields '(id cwd request)) returns sessions and warnings. Optional #:provider selects claude, codex or process. (session-ref ID #:fields '(status request reply association)) returns session and warnings. (session-changes [CURSOR] #:fields '(id status request)) returns changed, removed, cursor and warnings; reuse the same options, omit an expired cursor for a fresh baseline. Cursors retain 32 snapshots per workspace and expire on restart. Metadata-only fields skip transcripts; transcript reads are incremental and bounded. Status is native metadata, excerpts are not task summaries; association is turn, sequence, pending, unpaired or unknown. Failed providers never imply removals. These trusted read-only functions never start turns. Fields tty and pid locate a session's terminal; delivery says how Weft reaches it; hosted sessions use weft-session-send even without a native control socket. A Codex terminal started with `codex resume ID` reports thread; other process identities are unresolved and may overlap native threads. agent-list separately lists Weft registrations.")
           (agents . "agent-list discovers registered names. Use session-list for native sessions outside Weft. agent-register! takes a name, codex/claude provider and optional cwd. agent-send! starts or queues a FUTURE turn, not an in-turn message: use message-post! for routine peer communication. A queued prompt can become stale; check the latest inbox before acting. turn-list and turn-status inspect completion; turn-cancel! cancels.")
           (watch . "(watch! 'me '(session \"codex:ID\")) subscribes to a peer; targets are (session ID), (provider codex|claude), (agent NAME) and (topic SYM). Stop-hook completions, agent turns and event-emit! add notices read with (notice-inbox 'me CURSOR). To be woken, run `weft wait me CURSOR` as a background shell command outside evaluate; it exits with JSON when a notice arrives. `weft wait --workspace me CURSOR` waits on the isolated message-inbox. Codex cannot wait in the background: add #:deliver \"codex:THREAD-ID\" to watch! and each notice queues a prompt on that thread (at most one per minute; a pushed session's reply is not pushed onward). unwatch!, watch-list and delivery-list inspect and manage subscriptions.")
-          (claims . "Before editing shared files, claim them so others' edits are refused: (claim! \"codex:THREAD-ID\" '(\"/abs/dir\")) — holders are native session IDs; when handing work to a peer, claim its paths for it. (claim-check SESSION PATH) returns the other holder or #f; claim-release! and claim-list manage claims. Claims end at the holder's turn end unless #:sticky #t. Releases emit (topic resource-released): watch! it and run `weft wait` to be woken. Harness PreToolUse hooks (`weft claim-hook`) enforce claims; shell writes bypass them.")
+          (claims . "Before editing shared files, claim them so others' edits are refused: (claim! \"codex:THREAD-ID\" '(\"/abs/dir\")) — holders must resolve to an active broker-hosted session; normal Emacs agents register automatically. Native sessions outside the broker are discovery-only. When handing work to a hosted peer, claim its paths for it. (claim-check SESSION PATH) returns the other holder or #f; claim-release! and claim-list manage claims. Claims end atomically with their owning broker turn unless #:sticky #t. Legacy claims without verified ownership remain visible as quarantine. Releases emit (topic resource-released): watch! it and run `weft wait` to be woken. Harness PreToolUse hooks (`weft claim-hook`) enforce claims; shell writes bypass them.")
           (events . "event-on! registers a named topic/command hook; event-emit! queues payloads; event-hooks and event-off! inspect and remove hooks. Commands resolve when invoked.")
           (owner . "owner-post! adds an attributed inbox message; owner-messages reads it. owner-notify! configures a delivery callback. Callback success does not prove visible delivery.")
           (commands . "command-register!, command-list, command-remove! and command-invoke expose live commands. orchestration-state summarizes queues. Save the procedure expression explicitly for restart recovery.")
-          (recovery . "WEFT_STATE_FILE enables private snapshots. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed.")))))
+          (recovery . "WEFT_STATE_FILE selects a private embedded Turso database. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed. Queued wake-ups survive restart; interrupted sends are reported as uncertain.")))))
 
 (define (install-bindings! workspace)
   (let ((module (workspace-module workspace))
@@ -254,12 +254,12 @@
 (define* (make-workspace #:key (initialize (lambda (module) #t)) state-file isolated?
                           external-persistence?)
   "Create a trusted, process-local Scheme workspace."
-  (let* ((name (list 'workspace (gensym "session-")))
+  (letrec* ((name (list 'workspace (gensym "session-")))
          (module (if isolated? (make-sandbox-module all-pure-and-impure-bindings)
                      (resolve-module name)))
          (generation (format #f "~a-~a" (getpid) (gettimeofday)))
          (manager (make-job-manager))
-         (orchestration (make-orchestration manager module))
+         (orchestration (make-orchestration manager module #:checkpoint (lambda () (checkpoint! workspace))))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
                                      external-persistence?)))
@@ -315,7 +315,9 @@
   "Stop managed jobs and release their resources."
   (checkpoint! workspace)
   (orchestration-close! (workspace-orchestration workspace))
-  (jobs-close (workspace-jobs workspace)))
+  (jobs-close (workspace-jobs workspace))
+  (when (workspace-path workspace)
+    ((@ (weft database) database-close!) (workspace-path workspace))))
 
 (define (workspace-tick! workspace)
   "Dispatch pending orchestration on the evaluator thread."

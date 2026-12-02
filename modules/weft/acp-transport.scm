@@ -84,7 +84,7 @@
                     (memv char '(#\- #\_ #\. #\@ #\:))))
               (string->list host))))
 
-(define* (start-agent-service path state-file #:key (ssh-program "ssh")
+(define* (start-agent-service path state-file #:key (ssh-program "ssh") (legacy-claims '())
                               (dispatch #f) (close #f)
                               (on-failure (lambda (detail)
                                             (format (current-error-port) "Agent listener failed: ~s~%" detail))))
@@ -97,6 +97,12 @@
          (routes '()) (connections '()) (workers '())
          (mutex (make-mutex)) (writer (make-mutex))
          (listener #f) (accept-thread #f) (stopping? #f))
+    (unless (null? legacy-claims)
+      (dispatch `(("op" . "claims-import")
+                  ("claims" . ,(list->vector
+                                 (map (lambda (claim)
+                                        (map (lambda (entry) (cons (symbol->string (car entry)) (cdr entry))) claim))
+                                      legacy-claims))))))
     (define (save!) (when peer-file (write-state! peer-file peers)))
     (define (close-connection! connection)
       (with-mutex (vector-ref connection 1)

@@ -235,6 +235,7 @@
         (serve-workspace socket #:evaluator evaluate))
       (lambda ()
         (jobs-close manager)
+        ((@ (weft database) database-close!) state-file)
         (for-each (lambda (name)
                     (let ((file (string-append directory "/" name)))
                       (when (file-exists? file) (delete-file file))))

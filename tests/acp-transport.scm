@@ -55,7 +55,12 @@
     (chmod ssh-path #o700)
     (set! stop-remote (start-agent-service remote-path #f #:dispatch remote-handler #:close (lambda () #t)))
     (set! stop-local (start-agent-service local-path (string-append directory "/state")
-                      #:dispatch (lambda (request) '(("local" . #t))) #:close (lambda () #t)
+                      #:legacy-claims '(((path . "/legacy") (holder . "codex:old") (sticky . #t)))
+                      #:dispatch (lambda (request)
+                                   (when (equal? (assoc-ref request "op") "claims-import")
+                                     (test-assert "claims imported before listener opens"
+                                       (not (file-exists? local-path))))
+                                   '(("local" . #t))) #:close (lambda () #t)
                       #:ssh-program ssh-path))
     (test-equal "socket private" #o600 (stat:perms (stat local-path)))
     (test-error "live socket not replaced" #t
