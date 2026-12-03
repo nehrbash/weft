@@ -9,13 +9,14 @@
   #:use-module (weft state)
   #:use-module (weft advice)
   #:use-module (weft stage)
+  #:use-module (weft guide)
   #:use-module (srfi srfi-1)
   #:use-module (ice-9 match)
   #:export (make-workspace workspace-evaluate workspace-help workspace-state
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -34,7 +35,8 @@
   (stage-ops workspace-stage-ops set-workspace-stage-ops!)
   (mirror workspace-mirror set-workspace-mirror!)
   ;; (fresh . VIEW) when the host mirrored it during this evaluation, (armed . VIEW) for the next one.
-  (effect-view workspace-effect-view set-workspace-effect-view!))
+  (effect-view workspace-effect-view set-workspace-effect-view!)
+  (guide workspace-guide set-workspace-guide!))
 
 (define (checkpoint! workspace)
   (when (workspace-path workspace)
@@ -73,7 +75,8 @@
 (define (workspace-help workspace)
   "Describe this workspace's available operations and authority."
   (append
-    '((stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit source PNG bytes; the owner's viewer fetches them by hash. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Changing a table's rows or columns clears its index selection and the derived row output, and clears are absence, never null. Stage input, answers and render reports are owner-channel only.")
+    '((discovery . "Find functions by evaluating code. (workspace-functions #:prefix \"stage-\" #:limit 32) returns total, returned, remaining, next, truncated and entries of (name origin kind summary), sorted by name, never values; when remaining is positive pass next as #:after for the next page. (workspace-describe 'stage-emit!) returns origin, kind, signature, arity and documentation. Origin weft is a Weft function, user-defined is a workspace-defined binding, redefined replaced a built-in or Weft name, built-in is ordinary Scheme; origin describes the binding now and says nothing about who defined it. (procedure-documentation f) reads a docstring, and a docstring in a saved definition survives restart. workspace-help lists topics; workspace-functions lists bindings.")
+      (stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit source PNG bytes; the owner's viewer fetches them by hash. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Changing a table's rows or columns clears its index selection and the derived row output, and clears are absence, never null. Stage input, answers and render reports are owner-channel only.")
       (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change.")
       (saved . "(saved-set! 'name value) persists data; (saved-ref 'name) reads it, returning #f when absent or an optional fallback argument. (saved-cas! 'name expected replacement) atomically updates an existing saved value only if equal? to expected, returning #t or #f on conflict; re-read on conflict. saved-define! takes a name and quoted expression; saved-list inspects definitions; saved-remove! stops restoring one. Recovery evaluates saved expressions: keep them free of external effects. %weft-messages is reserved for the shared inbox.")
       (zones . "(zone-set! 'name TYPE DATA) publishes a zone. Examples: (zone-set! 'status 'text \"Ready\"), (zone-set! 'passed 'metric 5), (zone-set! 'checks 'table '((case result) (one pass))), (zone-set! 'flow 'wiring '((build test))). Metric accepts one number or string, not an alist; use a table for multiple counts. (zone-ref 'name) reads data, returning #f when absent or an optional fallback. zone-list lists zones; zone-remove! removes one.")
@@ -377,7 +380,7 @@
                   (and (not isolated?) (make-stage-store state-file))))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f #f)))
+                                     external-persistence? stage #f '() #f #f #f)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -399,6 +402,12 @@
         (begin
           (install-session-bindings! module)
           (install-orchestration-bindings! orchestration)))
+    (let ((guide (make-guide module)))
+      (module-define! module 'workspace-functions
+        (lambda* (#:key prefix after limit) (guide-functions guide #:prefix prefix #:after after #:limit limit)))
+      (module-define! module 'workspace-describe (lambda (name) (guide-describe guide name)))
+      (guide-seal! guide)
+      (set-workspace-guide! workspace guide))
     (set-module-public-interface! module module)
     (catch #t
       (lambda ()
@@ -499,7 +508,10 @@
     (set-workspace-effects! workspace '())
     (set-workspace-stage-ops! workspace '())
     (set-workspace-actor! workspace actor)
-    (when (workspace-isolated? workspace) (install-effect-bindings! workspace))
+    (when (workspace-isolated? workspace)
+      (install-effect-bindings! workspace)
+      (when (workspace-guide workspace)
+        (guide-rebound! (workspace-guide workspace) '(effect-propose! effect-list effect-status))))
     (let ((status (dynamic-wind
                     (lambda () #t)
                     (lambda () (evaluate-with-ports workspace code seconds output result-port))

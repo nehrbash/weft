@@ -27,6 +27,7 @@ check: build
 	guile --no-auto-compile -L modules tests/cli.scm
 	guile --no-auto-compile -L modules tests/stage.scm
 	guile --no-auto-compile -L modules tests/stage-runtime.scm
+	guile --no-auto-compile -L modules tests/guide.scm
 	guile --no-auto-compile -L modules tests/stage-isolated.scm
 	guile --no-auto-compile -L modules tests/stage-integration.scm
 	guile --no-auto-compile -L modules tests/effect-outcomes.scm

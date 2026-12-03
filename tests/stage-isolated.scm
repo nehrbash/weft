@@ -1,5 +1,5 @@
 (use-modules (weft isolated) (weft daemon) (weft state) (json)
-             (srfi srfi-64) (ice-9 rdelim))
+             (srfi srfi-64) (srfi srfi-1) (srfi srfi-13) (ice-9 rdelim))
 (test-begin "stage-isolated")
 (define runner (test-runner-current))
 (define directory (mkdtemp "/tmp/weft-stage-isolated-XXXXXX"))
@@ -179,6 +179,24 @@
         (assoc-ref (stage 'report-render "f" revision "error" "label missing" '("no label")) "ok"))
       (test-assert "agent sees render errors"
         (string-contains (assq-ref (evaluate "(assoc-ref (assoc-ref (stage-look 'f) \"render\") \"errors\")") 'value) "no label")))
+    (test-assert "a cold agent finds stage-emit! through the real evaluator"
+      (let ((listing (value "(workspace-functions #:prefix \"stage-e\")")))
+        (and (member 'stage-emit! (map (lambda (e) (assq-ref e 'name)) (assq-ref listing 'entries)))
+             (= (assq-ref listing 'remaining) 0))))
+    (test-assert "describe documents a function and a docstring-bearing user procedure"
+      (begin (evaluate "(define (cold-helper x) \"Helps cold agents.\" x)")
+             (let ((emit (value "(workspace-describe 'stage-emit!)"))
+                   (mine (value "(workspace-describe 'cold-helper)")))
+               (and (string-contains (assq-ref emit 'signature) "EXPECTED-REVISION")
+                    (eq? 'user-defined (assq-ref mine 'origin))
+                    (equal? "Helps cold agents." (assq-ref mine 'documentation))))))
+    (test-assert "the real worker lists no internal or trusted-only names"
+      (let ((names (map (lambda (e) (symbol->string (assq-ref e 'name)))
+                        (assq-ref (value "(workspace-functions #:limit 128)") 'entries))))
+        (and (not (any (lambda (n) (string-prefix? "%" n)) names))
+             (not (member "job-start" names)) (not (member "session-list" names)))))
+    (test-assert "an anonymous caller can read the guide"
+      (eq? 'ok (assq-ref (anonymous "(workspace-describe 'stage-emit!)") 'status)))
     (test-assert "snapshot carries the workspace generation"
       (string? (assoc-ref (snapshot) "workspace")))
     (test-equal "stage-expect refuses a stale generation" "stale-generation"
