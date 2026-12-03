@@ -375,12 +375,24 @@ mod tests {
             .trim()
             .parse::<u32>()
             .unwrap();
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            let (_, status) = stat.rsplit_once(") ").unwrap();
-            assert!(
-                matches!(status.chars().next(), Some('Z' | 'X' | 'x')),
-                "descendant is still running: {stat}"
-            );
+        // SIGKILL completion is asynchronous for grandchildren.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let (_, status) = stat.rsplit_once(") ").unwrap();
+                    if matches!(status.chars().next(), Some('Z' | 'X' | 'x')) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "descendant is still running: {stat}"
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => panic!("could not inspect descendant {pid}: {error}"),
+            }
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
