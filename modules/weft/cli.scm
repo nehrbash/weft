@@ -149,7 +149,7 @@
                       #:conversations
                       (make-conversation-client
                         (lambda (request)
-                          (agent-request request (agent-socket-path (default-socket-path)) #:seconds 2)))))
+                          (agent-request request (agent-socket-path (default-socket-path)) #:seconds 5)))))
 
 (define (notify-hook provider)
   (let* ((event (json->scm (current-input-port)))
