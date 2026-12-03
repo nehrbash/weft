@@ -12,10 +12,13 @@
 (call-with-output-file token-path (lambda (port) (display token port)))
 (chmod token-path #o600)
 (define (verify credential)
-  (if (equal? credential "good")
-      '(("participant" . "claude:abc") ("sessionId" . "s1") ("provider" . "claude")
-        ("credentialId" . "cid") ("owner" . "me"))
-      (error "Invalid participant credential")))
+  (cond ((equal? credential "good")
+         '(("participant" . "claude:abc") ("sessionId" . "s1") ("provider" . "claude")
+           ("credentialId" . "cid") ("owner" . "me")))
+        ((equal? credential "other")
+         '(("participant" . "claude:def") ("sessionId" . "s2") ("provider" . "claude")
+           ("credentialId" . "cid2") ("owner" . "me")))
+        (else (error "Invalid participant credential"))))
 (define (start!)
   (force-output)
   (set! child (primitive-fork))
@@ -38,6 +41,7 @@
   (when child (kill child SIGTERM) (waitpid child) (set! child #f)))
 (define (evaluate code) (remote-evaluate socket-path code #:credential "good"))
 (define (anonymous code) (remote-evaluate socket-path code))
+(define (as-other code) (remote-evaluate socket-path code #:credential "other"))
 (define (value code) (call-with-input-string (assq-ref (evaluate code) 'value) read))
 (define (owner operation . args) (apply owner-request socket-path token operation args))
 (define (snapshot) (json-string->scm (assq-ref (owner 'stage-snapshot) 'value)))
@@ -96,6 +100,57 @@
       (let ((snap (snapshot)))
         (and (integer? (assoc-ref snap "stageRevision"))
              (>= (assoc-ref snap "revision") (assoc-ref snap "stageRevision")))))
+    ;; btn (controls, press: string) -> shown (text, value: string)
+    (let* ((inputs (lambda () (assoc-ref (zone-of (snapshot) "shown") "inputs")))
+           (btn-revision (lambda () (assoc-ref (zone-of (snapshot) "btn") "revision")))
+           (emit-output (lambda (reply) (assq-ref reply 'output))))
+      (evaluate "(stage-publish! 'btn 'controls '((buttons ((id . \"go\")) ((id . \"stop\")))))")
+      (evaluate "(stage-publish! 'shown 'text \"idle\")")
+      (test-assert "the owner wires the route"
+        (assoc-ref (stage 'connect (assoc-ref (assoc-ref (snapshot) "control") "epoch")
+                          "r-press" "btn" "press" "shown" "value") "ok"))
+      (test-assert "an emit by the zone's writer is delivered without a driving lease"
+        (let* ((before (assoc-ref (snapshot) "control"))
+               (reply (evaluate "(stage-emit! 'btn 'press \"go\")")))
+          (and (eq? 'ok (assq-ref reply 'status))
+               (equal? "go" (assoc-ref (inputs) "value"))
+               (equal? before (assoc-ref (snapshot) "control")))))
+      (test-assert "an emit leaves the target's own outputs alone"
+        (null? (or (assoc-ref (zone-of (snapshot) "shown") "outputs") '())))
+      (test-assert "the writer's emit is recorded on its zone output"
+        (equal? "go" (assoc-ref (assoc-ref (zone-of (snapshot) "btn") "outputs") "press")))
+      (test-assert "an anonymous caller cannot emit"
+        (let ((reply (anonymous "(stage-emit! 'btn 'press \"anon\")")))
+          (and (eq? 'error (assq-ref reply 'status))
+               (string-contains (emit-output reply) "unverified")
+               (equal? "go" (assoc-ref (inputs) "value")))))
+      (test-assert "a verified non-writer cannot emit"
+        (let ((reply (as-other "(stage-emit! 'btn 'press \"intruder\")")))
+          (and (eq? 'error (assq-ref reply 'status))
+               (equal? "go" (assoc-ref (inputs) "value")))))
+      (test-assert "a stale expected revision is refused and nothing changes"
+        (let ((reply (evaluate (format #f "(stage-emit! 'btn 'press \"late\" ~a)" (+ 7 (btn-revision))))))
+          (and (eq? 'error (assq-ref reply 'status))
+               (string-contains (emit-output reply) "stale-revision")
+               (equal? "go" (assoc-ref (inputs) "value")))))
+      (test-assert "the current expected revision is accepted"
+        (let ((reply (evaluate (format #f "(stage-emit! 'btn 'press \"stop\" ~a)" (btn-revision)))))
+          (and (eq? 'ok (assq-ref reply 'status))
+               (equal? "stop" (assoc-ref (inputs) "value")))))
+      (test-assert "an unknown output port is a reported failure, not a success"
+        (let ((reply (evaluate "(stage-emit! 'btn 'nope \"x\")")))
+          (and (eq? 'error (assq-ref reply 'status))
+               (string-contains (emit-output reply) "invalid-port"))))
+      (test-assert "a value that is not an allowed button is refused and delivers nothing"
+        (let ((reply (evaluate "(stage-emit! 'btn 'press 42)")))
+          (and (eq? 'error (assq-ref reply 'status))
+               (equal? "stop" (assoc-ref (inputs) "value")))))
+      (test-equal "emitting a missing zone is a reported failure" 'error
+        (assq-ref (evaluate "(stage-emit! 'ghost 'press \"x\")") 'status))
+      (test-equal "a malformed call is a reported failure" 'error
+        (assq-ref (evaluate "(stage-emit! 'btn)") 'status))
+      (test-assert "the existing image and publish APIs still work beside emit"
+        (eq? 'ok (assq-ref (evaluate "(stage-publish! 'after 'text \"still here\")") 'status))))
     (let ((envelope (lambda (connection operation . arguments)
                       (remote-evaluate socket-path
                         (string-append "WEFT-OWNER "

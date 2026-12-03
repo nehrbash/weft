@@ -15,6 +15,10 @@
   (value "(let loop ((ks (vector->list (stage-kinds)))) (and (pair? ks) (or (and (equal? \"video\" (assoc-ref (car ks) \"kind\")) (equal? \"unsupported\" (assoc-ref (car ks) \"status\"))) (loop (cdr ks)))))"))
 (test-equal "agents cannot hold a lease unverified" 'error (status "(stage-acquire!)"))
 (test-equal "stage topic is documented" #t (value "(string? (workspace-help 'stage))"))
+(test-assert "the guide documents stage-emit! and one-hop linking"
+  (value "(let ((g (workspace-help 'stage))) (and (string-contains g \"stage-emit!\") (string-contains g \"one hop\") (string-contains g \"last-write-wins\")))"))
+(test-equal "stage-emit! requires a zone, port and value" 'error (status "(stage-emit! 'f)"))
+(test-equal "stage-emit! on an unknown zone is reported, not swallowed" 'error (status "(stage-emit! 'ghost 'submit \"x\")"))
 (test-equal "default actor is attributed" "agent:local" (value "(assoc-ref (stage-look 'f) \"participant\")"))
 (test-equal "named actors attribute separately" 'ok (status "(stage-publish! 'g 'text \"x\")" #:actor "peer"))
 (test-equal "peer provenance" "peer" (value "(assoc-ref (stage-look 'g) \"participant\")"))

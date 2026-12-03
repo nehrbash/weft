@@ -360,9 +360,9 @@
       (supported 'stats "Up to 16 labelled values."
                  "{items: [{label, value, unit?}]}" '()
                  (records-normalizer "items" `(("label" #t ,(text-limit 128)) ("value" #t ,scalar-value) ("unit" #f ,(text-limit 32))) 16 "stats"))
-      (supported 'table "Rows under a header. Selecting a row emits its index on selection."
+      (supported 'table "Rows under a header. Selecting a row emits its index on selection and, when column names are unique, the row as a record on row."
                  "list of rows; first row is the header; cells are strings, numbers or booleans"
-                 '(("selection" "out" "integer") ("rows" "in" "table")) normalize-table)
+                 '(("selection" "out" "integer") ("row" "out" "record") ("rows" "in" "table")) normalize-table)
       (supported 'form "Typed input fields. Submitting emits a record keyed by field name on submit."
                  "list of fields: (name label type . options) or ((name . N) (label . L) (type . T) (options . O) (required . #t) (placeholder . P)); type is text|number|integer|choice|boolean; or {fields, submit?}"
                  '(("submit" "out" "record") ("values" "in" "record")) normalize-form)
@@ -382,11 +382,11 @@
                  (records-normalizer "events" `(("time" #t ,scalar-value) ("label" #t ,(text-limit 512))) 500 "timeline"))
       (supported 'job "One job's title, state and progress."
                  "{title, state: queued|running|done|failed|cancelled|unknown, progress?: 0..1}" '() normalize-job)
-      (supported 'chart "Bars of up to 64 labelled numbers; the renderer draws the first 12."
+      (supported 'chart "Bars of up to 64 labelled numbers; the renderer paginates them."
                  "{series: [{label, value: number}]}" '()
                  (records-normalizer "series" `(("label" #t ,(text-limit 128)) ("value" #t ,number-value)) 64 "chart"))
-      (supported 'inspector "Key/value pairs for inspecting an object; at most 200."
-                 "{entries: [{key, value}]}" '() (records-normalizer "entries" pairs-spec 200 "inspector"))
+      (supported 'inspector "Key/value pairs for inspecting an object; at most 200. A record arriving on port value replaces the shown entries."
+                 "{entries: [{key, value}]}" '(("value" "in" "record")) (records-normalizer "entries" pairs-spec 200 "inspector"))
       (supported 'wiring "Key/value pairs describing connections; at most 200."
                  "{entries: [{key, value}]}" '() (records-normalizer "entries" pairs-spec 200 "wiring"))
       (supported 'image "One PNG with required alt text. Snapshots carry its hash, size and alt; viewers fetch the bytes by hash."
@@ -411,6 +411,19 @@
 (define (port-vector ports)
   (list->vector (map (lambda (p) `(("name" . ,(car p)) ("direction" . ,(cadr p)) ("type" . ,(caddr p)))) ports)))
 
+(define (zone-port-vector zone)
+  "Ports of ZONE with the record fields and availability its current content gives them."
+  (list->vector
+    (map (lambda (p)
+           (let ((fields (and (equal? "record" (caddr p)) (port-fields zone (car p))))
+                 (problem (port-unavailable zone (car p) (cadr p))))
+             `(("name" . ,(car p)) ("direction" . ,(cadr p)) ("type" . ,(caddr p))
+               ("fields" . ,(if fields
+                                (list->vector (map (lambda (f) `(("name" . ,(car f)) ("type" . ,(cadr f)) ("required" . ,(caddr f)))) fields))
+                                'null))
+               ("available" . ,(not problem)) ("reason" . ,(or-null problem)))))
+         (kind-ports (kind-of-zone zone)))))
+
 (define (stage-kinds)
   "Registry of zone kinds with status, schema and ports as JSON-ready data."
   (list->vector
@@ -429,6 +442,83 @@
 
 (define (type-compatible? from to)
   (or (equal? from to) (and (equal? from "integer") (equal? to "number"))))
+
+(define (coerce-flat-record port value)
+  (unless (and (list? value) (every pair? value) (<= (length value) 200))
+    (fail 'invalid-port "port ~a expects a record of at most 200 entries" port))
+  (let ((record (map (lambda (p) (cons (->name (car p) "record key") (scalar (cdr p) "record value"))) value)))
+    (let ((keys (map car record)))
+      (unless (= (length keys) (length (delete-duplicates keys)))
+        (fail 'invalid-port "port ~a record has duplicate keys" port)))
+    record))
+
+(define (zone-kind zone) (string->symbol (assq-ref zone 'kind)))
+
+(define (table-columns zone)
+  (vector->list (assoc-ref (assq-ref zone 'data) "columns")))
+
+(define (unique-columns? zone)
+  (let ((columns (table-columns zone)))
+    (= (length columns) (length (delete-duplicates columns)))))
+
+(define (port-fields zone name)
+  "Declared record schema of port NAME as ((name type required options) ...), or #f when the record is open."
+  (case (zone-kind zone)
+    ((form)
+     (and (member name '("submit" "values"))
+          (map (lambda (f)
+                 (list (assoc-ref f "name") (assoc-ref f "type") (and (assoc-ref f "required") #t)
+                       (vector->list (assoc-ref f "options"))))
+               (vector->list (assoc-ref (assq-ref zone 'data) "fields")))))
+    ((table)
+     (and (equal? name "row") (map (lambda (c) (list c "any" #t '())) (table-columns zone))))
+    (else #f)))
+
+(define (port-unavailable zone name direction)
+  "Why port NAME cannot currently carry a value, or #f."
+  (and (eq? 'table (zone-kind zone)) (equal? name "row") (equal? direction "out")
+       (not (unique-columns? zone))
+       "table column names are not unique"))
+
+(define (field-compatible? from to)
+  (let ((a (cadr from)) (b (cadr to)))
+    (cond ((or (equal? a "any") (equal? b "any")) #t)
+          ((and (equal? a "choice") (equal? b "choice")) (lset<= equal? (cadddr from) (cadddr to)))
+          ((and (equal? a "choice") (equal? b "text")) #t)
+          (else (type-compatible? a b)))))
+
+(define (schema-problem source target)
+  "Why records described by SOURCE fields cannot feed TARGET fields, or #f. #f fields are open."
+  (and source target
+       (or (any (lambda (s)
+                  (let ((t (assoc (car s) target)))
+                    (cond ((not t) (format #f "field ~a is not accepted by the target" (car s)))
+                          ((not (field-compatible? s t))
+                           (format #f "field ~a: ~a cannot feed ~a" (car s) (cadr s) (cadr t)))
+                          (else #f))))
+                source)
+           (any (lambda (t)
+                  (let ((s (assoc (car t) source)))
+                    (and (caddr t) (not (and s (caddr s)))
+                         (format #f "required field ~a is not always supplied by the source" (car t)))))
+                target))))
+
+(define (route-problem stage route)
+  "Why ROUTE cannot deliver given the current zone content, or #f."
+  (let* ((from (assq-ref route 'from)) (to (assq-ref route 'to))
+         (source (zone-ref stage (car from))) (target (zone-ref stage (car to))))
+    (or (let ((out (zone-port source (cadr from) "out")) (in (zone-port target (cadr to) "in")))
+          (cond ((not out) (format #f "zone ~a has no output port ~a" (car from) (cadr from)))
+                ((not in) (format #f "zone ~a has no input port ~a" (car to) (cadr to)))
+                ((not (type-compatible? (caddr out) (caddr in)))
+                 (format #f "port ~a (~a) cannot feed port ~a (~a)" (cadr from) (caddr out) (cadr to) (caddr in)))
+                (else #f)))
+        (port-unavailable source (cadr from) "out")
+        (schema-problem (port-fields source (cadr from)) (port-fields target (cadr to))))))
+
+(define (route-state route) (or (assq-ref route 'state) 'active))
+(define (route-active? route) (eq? 'active (route-state route)))
+(define (zone-providers zone) (or (assq-ref zone 'providers) '()))
 
 (define (coerce-record zone value)
   (let* ((fields (vector->list (assoc-ref (assq-ref zone 'data) "fields")))
@@ -471,9 +561,10 @@
                    (vector-length (assoc-ref (assq-ref zone 'data) "rows")))))
          value)
         ((equal? type "record")
-         (if (eq? 'form (string->symbol (assq-ref zone 'kind)))
-             (coerce-record zone value)
-             (fail 'invalid-port "port ~a record has no schema" port)))
+         (case (string->symbol (assq-ref zone 'kind))
+           ((form) (coerce-record zone value))
+           ((inspector) (coerce-flat-record port value))
+           (else (fail 'invalid-port "port ~a record has no schema" port))))
         ((equal? type "table") (normalize-table value))
         (else (fail 'invalid-port "unsupported port type ~a" type))))
 
@@ -542,6 +633,55 @@
   (or (owner? actor) (equal? (assq-ref zone 'participant) (actor-id actor))
       (eq? 'shared (assq-ref zone 'access))))
 
+;; In-memory form of stage_inputs: per zone, `inputs` (port . value) and `providers` (port . route id).
+(define (clear-inputs stage gone?)
+  "STAGE without the inputs whose (zone port route) satisfy GONE?; each affected zone gets a new revision."
+  (stage-with stage 'zones
+    (map (lambda (z)
+           (let ((dropped (filter (lambda (p) (gone? (assq-ref z 'id) (car p) (cdr p))) (zone-providers z))))
+             (if (null? dropped)
+                 z
+                 (let ((ports (map car dropped)))
+                   (set-field
+                     (set-field (set-field z 'inputs (remove (lambda (p) (member (car p) ports)) (assq-ref z 'inputs)))
+                                'providers (remove (lambda (p) (member (car p) ports)) (zone-providers z)))
+                     'revision (+ 1 (assq-ref z 'revision)))))))
+         (stage-zones stage))))
+
+(define (clear-route-inputs stage route-ids)
+  (if (null? route-ids)
+      stage
+      (clear-inputs stage (lambda (zone port route) (member route route-ids)))))
+
+(define (route-with-problem route problem)
+  (let ((state (if problem 'inactive 'active)))
+    (if (and (eq? state (route-state route)) (equal? problem (assq-ref route 'reason)))
+        route
+        (set-field (set-field route 'state state) 'reason problem))))
+
+(define (revalidate stage zone-id)
+  "STAGE with every route touching ZONE-ID marked active or inactive for the current content.
+Invalidating a route deletes the inputs it provided and keeps the route."
+  (let* ((touches? (lambda (r) (or (equal? zone-id (car (assq-ref r 'from))) (equal? zone-id (car (assq-ref r 'to))))))
+         (routes (map (lambda (r)
+                        (if (touches? r)
+                            (route-with-problem r (route-problem stage r))
+                            r))
+                      (stage-routes stage)))
+         (newly-inactive (filter-map (lambda (before after)
+                                       (and (route-active? before) (not (route-active? after)) (assq-ref after 'id)))
+                                     (stage-routes stage) routes)))
+    (clear-route-inputs (stage-with stage 'routes routes) newly-inactive)))
+
+(define (revalidate-all stage)
+  "STAGE with every route rechecked against the current content; unchanged stages come back as-is."
+  (let* ((routes (map (lambda (r) (route-with-problem r (route-problem stage r))) (stage-routes stage)))
+         (invalid (filter-map (lambda (r) (and (not (route-active? r)) (assq-ref r 'id))) routes))
+         (next (clear-route-inputs (stage-with stage 'routes routes) invalid)))
+    (if (and (equal? (stage-routes next) (stage-routes stage)) (equal? (stage-zones next) (stage-zones stage)))
+        stage
+        (bump next))))
+
 (define (op-publish stage actor id kind data access)
   (let* ((id (identifier id "zone id"))
          (kind-name (if (symbol? kind) kind (string->symbol (->name kind "kind"))))
@@ -554,34 +694,44 @@
       (fail 'forbidden "zone ~a belongs to ~a and is not shared" id (or (assq-ref old 'participant) "nobody")))
     (when (and (not old) (>= (length (stage-zones stage)) 64)) (fail 'limit "zone limit reached"))
     (let* ((same-kind? (and old (equal? (assq-ref old 'kind) (symbol->string kind-name))))
+           (reshaped? (and same-kind? (eq? 'table kind-name) (not (equal? data (assq-ref old 'data)))))
+           (cleared (if reshaped? '("selection" "row") '()))
            (zone `((id . ,id) (kind . ,(symbol->string kind-name)) (data . ,data)
                    (revision . ,(+ 1 (if old (assq-ref old 'revision) 0)))
                    (participant . ,(if old (assq-ref old 'participant) (actor-id actor)))
                    (access . ,(if old (if (owner? actor) access (assq-ref old 'access)) access))
-                   (inputs . ,(if same-kind? (assq-ref old 'inputs) '()))
-                   (outputs . ,(if same-kind? (assq-ref old 'outputs) '()))))
+                   (inputs . ()) (providers . ())
+                   (outputs . ,(if same-kind?
+                                   (remove (lambda (p) (member (car p) cleared)) (assq-ref old 'outputs))
+                                   '()))))
            (zones (if old (replace-zone stage zone) (append (stage-zones stage) (list zone))))
            (pixels (and (eq? kind-name 'image) (image-pixel-bytes zones)))
-           (routes (filter (lambda (r)
-                             (let ((from (assq-ref r 'from)) (to (assq-ref r 'to)))
-                               (or same-kind? (and (not (equal? id (car from))) (not (equal? id (car to)))))))
-                           (stage-routes stage))))
+           (stale (filter-map (lambda (r)
+                                (and (equal? id (car (assq-ref r 'from)))
+                                     (or (not same-kind?) (member (cadr (assq-ref r 'from)) cleared))
+                                     (assq-ref r 'id)))
+                              (stage-routes stage))))
       (when (and pixels (> pixels image-pixel-budget))
         (fail 'limit "images would need ~a RGBA bytes; the stage allows ~a" pixels image-pixel-budget))
-      (values (bump stage 'zones zones 'routes routes
-                      'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
+      (values (bump (revalidate
+                      (clear-route-inputs (stage-with stage 'zones zones) stale)
+                      id)
+                    'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
               (assq-ref zone 'revision)))))
 
 (define (op-remove stage actor id)
   (let* ((id (reference id)) (zone (require-zone stage id)))
     (unless (can-write-zone? actor zone) (fail 'forbidden "zone ~a belongs to ~a" id (assq-ref zone 'participant)))
-    (values (bump stage
-              'zones (remove (lambda (z) (equal? id (assq-ref z 'id))) (stage-zones stage))
-              'layout (remove (lambda (l) (equal? id (car l))) (stage-layout stage))
-              'routes (remove (lambda (r) (or (equal? id (car (assq-ref r 'from))) (equal? id (car (assq-ref r 'to)))))
-                              (stage-routes stage))
-              'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
-            #t)))
+    (let* ((touches? (lambda (r) (or (equal? id (car (assq-ref r 'from))) (equal? id (car (assq-ref r 'to))))))
+           (dropped (map (lambda (r) (assq-ref r 'id)) (filter touches? (stage-routes stage)))))
+      (values (bump (clear-route-inputs
+                      (stage-with stage
+                        'zones (remove (lambda (z) (equal? id (assq-ref z 'id))) (stage-zones stage))
+                        'routes (remove touches? (stage-routes stage)))
+                      dropped)
+                'layout (remove (lambda (l) (equal? id (car l))) (stage-layout stage))
+                'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
+              #t))))
 
 (define (coord x what max)
   (unless (and (real? x) (finite? x) (<= 0 x max)) (fail 'invalid-data "~a must be a number in [0,~a]" what max))
@@ -622,17 +772,20 @@
                                  (equal? (assq-ref r 'to) (list to-zone to-port)))) (stage-routes stage))
       (fail 'invalid-data "that route already exists"))
     (when (>= (length (stage-routes stage)) 128) (fail 'limit "route limit reached"))
-    (values (bump stage 'routes
-              (append (stage-routes stage)
-                      (list `((id . ,id) (from . ,(list from-zone from-port)) (to . ,(list to-zone to-port)) (last . #f)))))
-            id)))
+    (let* ((route `((id . ,id) (from . ,(list from-zone from-port)) (to . ,(list to-zone to-port))
+                    (state . active) (reason . #f) (last . #f)))
+           (problem (route-problem stage route)))
+      (when problem (fail 'incompatible-route "~a:~a cannot feed ~a:~a: ~a" from-zone from-port to-zone to-port problem))
+      (values (bump stage 'routes (append (stage-routes stage) (list route))) id))))
 
 (define (op-disconnect stage actor epoch route)
   (define id (reference route))
   (require-control stage actor epoch)
   (unless (find (lambda (r) (equal? id (assq-ref r 'id))) (stage-routes stage))
     (fail 'unknown-route "no route named ~a" id))
-  (values (bump stage 'routes (remove (lambda (r) (equal? id (assq-ref r 'id))) (stage-routes stage))) #t))
+  (values (bump (clear-route-inputs (stage-with stage 'routes (remove (lambda (r) (equal? id (assq-ref r 'id))) (stage-routes stage)))
+                                    (list id)))
+          #t))
 
 (define (op-acquire stage actor)
   (let ((participant (participant-ref stage (actor-id actor))))
@@ -725,6 +878,57 @@
                    (stage-participants stage)))
             #t)))
 
+(define (derive-outputs zone port)
+  (if (and (eq? 'table (zone-kind zone)) (equal? port "selection"))
+      (let* ((outputs (remove (lambda (p) (equal? "row" (car p))) (assq-ref zone 'outputs)))
+             (rows (assoc-ref (assq-ref zone 'data) "rows"))
+             (selected (assoc-ref outputs "selection")))
+        (set-field zone 'outputs
+                   (if (unique-columns? zone)
+                       (set-field outputs "row"
+                                  (map cons (table-columns zone) (vector->list (vector-ref rows selected))))
+                       outputs)))
+      zone))
+
+(define (route-delivery route to-zone to-port in value)
+  (catch 'stage-error
+    (lambda () (coerce-port to-zone to-port (caddr in) value))
+    (lambda (key code message) (fail code "route ~a: ~a" (assq-ref route 'id) message))))
+
+(define (send stage zone-id port raw)
+  "Set output PORT of ZONE-ID to RAW and deliver it one hop along active routes; (values stage deliveries).
+Nothing changes unless every delivery succeeds."
+  (let* ((zone (require-zone stage zone-id))
+         (out (or (zone-port zone port "out") (fail 'invalid-port "zone ~a has no output port ~a" zone-id port))))
+    (when (and (eq? 'table (zone-kind zone)) (equal? port "row"))
+      (fail 'invalid-port "port row is derived from selection"))
+    (let* ((value (coerce-port zone port (caddr out) raw))
+           (zone (derive-outputs (set-field zone 'outputs (set-field (assq-ref zone 'outputs) port value)) port))
+           (emitted (filter-map (lambda (name) (assoc name (assq-ref zone 'outputs)))
+                                (if (equal? port "selection") (list port "row") (list port))))
+           (stage (stage-with stage 'zones (replace-zone stage zone)))
+           (deliveries '()))
+      (let loop ((routes (stage-routes stage)) (stage stage) (kept '()))
+        (if (null? routes)
+            (values (stage-with stage 'routes (reverse kept)) (reverse deliveries))
+            (let* ((route (car routes))
+                   (from (assq-ref route 'from))
+                   (emission (and (route-active? route) (equal? zone-id (car from)) (assoc (cadr from) emitted))))
+              (if emission
+                  (let* ((to-zone (zone-ref stage (car (assq-ref route 'to))))
+                         (to-port (cadr (assq-ref route 'to)))
+                         (delivered (route-delivery route to-zone to-port (zone-port to-zone to-port "in") (cdr emission)))
+                         (to-zone (set-field
+                                    (set-field (set-field to-zone 'inputs (set-field (assq-ref to-zone 'inputs) to-port delivered))
+                                               'providers (set-field (zone-providers to-zone) to-port (assq-ref route 'id)))
+                                    'revision (+ 1 (assq-ref to-zone 'revision)))))
+                    (set! deliveries (cons `(("route" . ,(assq-ref route 'id)) ("zone" . ,(assq-ref to-zone 'id))
+                                            ("port" . ,to-port) ("revision" . ,(assq-ref to-zone 'revision)))
+                                          deliveries))
+                    (loop (cdr routes) (stage-with stage 'zones (replace-zone stage to-zone))
+                          (cons (set-field route 'last delivered) kept)))
+                  (loop (cdr routes) stage (cons route kept)))))))))
+
 (define (op-input stage actor generation zone-id revision port value)
   (require-owner actor "stage input")
   (unless (equal? generation (stage-generation stage))
@@ -732,28 +936,17 @@
   (let* ((zone-id (reference zone-id)) (zone (require-zone stage zone-id)))
     (unless (equal? revision (assq-ref zone 'revision))
       (fail 'stale-revision "zone ~a is at revision ~a, not ~a" zone-id (assq-ref zone 'revision) revision))
-    (let* ((out (or (zone-port zone port "out") (fail 'invalid-port "zone ~a has no output port ~a" zone-id port)))
-           (value (coerce-port zone port (caddr out) value))
-           (zone (set-field zone 'outputs (set-field (assq-ref zone 'outputs) port value)))
-           (stage (stage-with stage 'zones (replace-zone stage zone)))
-           (deliveries '()))
-      (let loop ((routes (stage-routes stage)) (stage stage) (kept '()))
-        (if (null? routes)
-            (values (bump stage 'routes (reverse kept)) (reverse deliveries))
-            (let ((route (car routes)))
-              (if (equal? (assq-ref route 'from) (list zone-id port))
-                  (let* ((to-zone (zone-ref stage (car (assq-ref route 'to))))
-                         (to-port (cadr (assq-ref route 'to)))
-                         (in (zone-port to-zone to-port "in"))
-                         (delivered (coerce-port to-zone to-port (caddr in) value))
-                         (to-zone (set-field (set-field to-zone 'inputs (set-field (assq-ref to-zone 'inputs) to-port delivered))
-                                             'revision (+ 1 (assq-ref to-zone 'revision)))))
-                    (set! deliveries (cons `(("route" . ,(assq-ref route 'id)) ("zone" . ,(assq-ref to-zone 'id))
-                                            ("port" . ,to-port) ("revision" . ,(assq-ref to-zone 'revision)))
-                                          deliveries))
-                    (loop (cdr routes) (stage-with stage 'zones (replace-zone stage to-zone))
-                          (cons (set-field route 'last delivered) kept)))
-                  (loop (cdr routes) stage (cons route kept)))))))))
+    (call-with-values (lambda () (send stage zone-id port value))
+      (lambda (stage deliveries) (values (bump stage) deliveries)))))
+
+(define* (op-emit stage actor zone-id port value #:optional revision)
+  (let* ((zone-id (reference zone-id)) (zone (require-zone stage zone-id)))
+    (unless (can-write-zone? actor zone)
+      (fail 'forbidden "zone ~a belongs to ~a and is not shared" zone-id (or (assq-ref zone 'participant) "nobody")))
+    (when (and revision (not (eq? 'null revision)) (not (equal? revision (assq-ref zone 'revision))))
+      (fail 'stale-revision "zone ~a is at revision ~a, not ~a" zone-id (assq-ref zone 'revision) revision))
+    (call-with-values (lambda () (send stage zone-id (->name port "port") value))
+      (lambda (stage deliveries) (values (bump stage) deliveries)))))
 
 (define max-viewers 4)
 (define render-text-limit 256)
@@ -887,6 +1080,8 @@
       (('join id session origin) (op-join stage actor id session origin))
       (('leave id) (op-leave stage actor id))
       (('input generation zone revision port value) (op-input stage actor generation zone revision port value))
+      (('emit zone port value) (op-emit stage actor zone port value))
+      (('emit zone port value revision) (op-emit stage actor zone port value revision))
       (('report-render zone revision status summary errors)
        (op-render-report stage actor "owner" zone revision "presented" status summary errors))
       (('report-render zone revision status summary errors viewer artifact)
@@ -943,7 +1138,7 @@
                     (map (lambda (z)
                            `(("id" . ,(assq-ref z 'id)) ("kind" . ,(assq-ref z 'kind))
                              ("data" . ,(public-data z))
-                             ("ports" . ,(port-vector (kind-ports (kind-of-zone z))))
+                             ("ports" . ,(zone-port-vector z))
                              ("revision" . ,(assq-ref z 'revision))
                              ("participant" . ,(assq-ref z 'participant))
                              ("access" . ,(symbol->string (assq-ref z 'access)))
@@ -961,6 +1156,8 @@
                               `(("id" . ,(assq-ref r 'id))
                                 ("from" . (("zone" . ,(car from)) ("port" . ,(cadr from))))
                                 ("to" . (("zone" . ,(car to)) ("port" . ,(cadr to))))
+                                ("state" . ,(symbol->string (route-state r)))
+                                ("reason" . ,(or-null (assq-ref r 'reason)))
                                 ("last" . ,(or-null (assq-ref r 'last))))))
                           (stage-routes stage))))
       ("control" . (("locked" . ,(stage-locked stage)) ("driver" . ,(or-null (stage-driver stage)))
@@ -980,6 +1177,10 @@
                                            ("answer" . ,(or-null (assq-ref d 'answer)))))
                              (stage-decisions stage)))))))
 
+(define route-columns
+  '(("state" . "ALTER TABLE stage_routes ADD COLUMN state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','inactive'))")
+    ("reason" . "ALTER TABLE stage_routes ADD COLUMN reason TEXT")))
+
 (define (stage-database-init! path)
   (database-call path
     (map sql
@@ -987,10 +1188,20 @@
         "CREATE TABLE IF NOT EXISTS stage_meta (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, epoch INTEGER NOT NULL, locked INTEGER NOT NULL CHECK(locked IN (0,1)), driver TEXT REFERENCES stage_participants(id))"
         "CREATE TABLE IF NOT EXISTS stage_zones (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, revision INTEGER NOT NULL, participant TEXT NOT NULL REFERENCES stage_participants(id), access TEXT NOT NULL CHECK(access IN ('creator','shared')), inputs TEXT NOT NULL, outputs TEXT NOT NULL, render TEXT)"
         "CREATE TABLE IF NOT EXISTS stage_layout (zone TEXT PRIMARY KEY REFERENCES stage_zones(id) ON DELETE CASCADE, x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL CHECK(width>0), height REAL NOT NULL CHECK(height>0))"
-        "CREATE TABLE IF NOT EXISTS stage_routes (id TEXT PRIMARY KEY, from_zone TEXT NOT NULL REFERENCES stage_zones(id) ON DELETE CASCADE, from_port TEXT NOT NULL, to_zone TEXT NOT NULL REFERENCES stage_zones(id) ON DELETE CASCADE, to_port TEXT NOT NULL, last TEXT, CHECK(from_zone<>to_zone))"
+        "CREATE TABLE IF NOT EXISTS stage_routes (id TEXT PRIMARY KEY, from_zone TEXT NOT NULL REFERENCES stage_zones(id) ON DELETE CASCADE, from_port TEXT NOT NULL, to_zone TEXT NOT NULL REFERENCES stage_zones(id) ON DELETE CASCADE, to_port TEXT NOT NULL, last TEXT, state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','inactive')), reason TEXT, CHECK(from_zone<>to_zone))"
         "CREATE TABLE IF NOT EXISTS stage_decisions (id TEXT PRIMARY KEY, participant TEXT NOT NULL REFERENCES stage_participants(id), question TEXT NOT NULL, options TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','answered','cancelled')), answer TEXT, answered_by TEXT REFERENCES stage_participants(id))"
         "CREATE TABLE IF NOT EXISTS stage_renders (viewer TEXT NOT NULL, zone TEXT NOT NULL REFERENCES stage_zones(id) ON DELETE CASCADE, revision INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('presented','offscreen','unavailable')), status TEXT NOT NULL CHECK(status IN ('ok','error')), summary TEXT NOT NULL, errors TEXT NOT NULL, reported_at INTEGER NOT NULL, art_width INTEGER, art_height INTEGER, art_source TEXT, art_bytes INTEGER, art_sha256 TEXT, png TEXT, PRIMARY KEY(viewer, zone), CHECK((png IS NULL) OR (art_bytes IS NOT NULL AND art_bytes <= 524288)))"))
-    #:transaction? #t))
+    #:transaction? #t)
+  (let ((present (map (lambda (row) (vector-ref row 0))
+                      (vector->list (car (database-call path (list (sql-query "SELECT name FROM pragma_table_info('stage_routes')"))))))))
+    (database-call path
+      (append
+        (filter-map (lambda (column) (and (not (member (car column) present)) (sql (cdr column)))) route-columns)
+        (map sql
+          '("CREATE UNIQUE INDEX IF NOT EXISTS stage_routes_target ON stage_routes(id,to_zone,to_port)"
+            "CREATE TABLE IF NOT EXISTS stage_inputs (zone TEXT NOT NULL, port TEXT NOT NULL, route TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(zone,port), FOREIGN KEY(route,zone,port) REFERENCES stage_routes(id,to_zone,to_port) ON DELETE CASCADE)"
+            "UPDATE stage_zones SET inputs='{}' WHERE inputs<>'{}'")))
+      #:transaction? #t)))
 
 (define (j value) (scm->json-string value))
 
@@ -1003,9 +1214,15 @@
             (cons 'zones (keyed (lambda (z) (assq-ref z 'id)) (stage-zones stage)))
             (cons 'layout (keyed car (stage-layout stage)))
             (cons 'routes (keyed (lambda (r) (assq-ref r 'id)) (stage-routes stage)))
+            (cons 'inputs (append-map (lambda (z)
+                                        (map (lambda (p)
+                                               (let ((row (list (assq-ref z 'id) (car p) (cdr p) (assoc-ref (assq-ref z 'inputs) (car p)))))
+                                                 (cons (list (car row) (cadr row)) row)))
+                                             (zone-providers z)))
+                                      (stage-zones stage)))
             (cons 'decisions (keyed (lambda (d) (assq-ref d 'id)) (stage-decisions stage)))
             (cons 'renders (keyed (lambda (r) (list (assq-ref r 'viewer) (assq-ref r 'zone))) (stage-renders stage))))
-      (map (lambda (t) (cons t '())) '(participants meta zones layout routes decisions renders))))
+      (map (lambda (t) (cons t '())) '(participants meta zones layout routes inputs decisions renders))))
 
 (define (same-row? a b) (or (eq? a b) (equal? a b)))
 
@@ -1030,15 +1247,19 @@
      (sql "INSERT INTO stage_zones(id,kind,data,revision,participant,access,inputs,outputs) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,data=excluded.data,revision=excluded.revision,participant=excluded.participant,access=excluded.access,inputs=excluded.inputs,outputs=excluded.outputs"
           (assq-ref row 'id) (assq-ref row 'kind) (j (assq-ref row 'data)) (assq-ref row 'revision)
           (assq-ref row 'participant) (symbol->string (assq-ref row 'access))
-          (j (assq-ref row 'inputs)) (j (assq-ref row 'outputs))))
+          "{}" (j (assq-ref row 'outputs))))
     ((layout)
      (sql "INSERT INTO stage_layout(zone,x,y,width,height) VALUES(?,?,?,?,?) ON CONFLICT(zone) DO UPDATE SET x=excluded.x,y=excluded.y,width=excluded.width,height=excluded.height"
           (car row) (cadr row) (caddr row) (cadddr row) (list-ref row 4)))
     ((routes)
-     (sql "INSERT INTO stage_routes(id,from_zone,from_port,to_zone,to_port,last) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET from_zone=excluded.from_zone,from_port=excluded.from_port,to_zone=excluded.to_zone,to_port=excluded.to_port,last=excluded.last"
+     (sql "INSERT INTO stage_routes(id,from_zone,from_port,to_zone,to_port,last,state,reason) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET from_zone=excluded.from_zone,from_port=excluded.from_port,to_zone=excluded.to_zone,to_port=excluded.to_port,last=excluded.last,state=excluded.state,reason=excluded.reason"
           (assq-ref row 'id) (car (assq-ref row 'from)) (cadr (assq-ref row 'from))
           (car (assq-ref row 'to)) (cadr (assq-ref row 'to))
-          (if (assq-ref row 'last) (j (assq-ref row 'last)) 'null)))
+          (if (assq-ref row 'last) (j (assq-ref row 'last)) 'null)
+          (symbol->string (route-state row)) (or-null (assq-ref row 'reason))))
+    ((inputs)
+     (sql "INSERT INTO stage_inputs(zone,port,route,value) VALUES(?,?,?,?) ON CONFLICT(zone,port) DO UPDATE SET route=excluded.route,value=excluded.value"
+          (car row) (cadr row) (caddr row) (j (cadddr row))))
     ((decisions)
      (sql "INSERT INTO stage_decisions(id,participant,question,options,state,answer,answered_by) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET participant=excluded.participant,question=excluded.question,options=excluded.options,state=excluded.state,answer=excluded.answer,answered_by=excluded.answered_by"
           (assq-ref row 'id) (assq-ref row 'participant) (assq-ref row 'question)
@@ -1060,6 +1281,7 @@
     ((zones) (sql "DELETE FROM stage_zones WHERE id=?" key))
     ((layout) (sql "DELETE FROM stage_layout WHERE zone=?" key))
     ((routes) (sql "DELETE FROM stage_routes WHERE id=?" key))
+    ((inputs) (sql "DELETE FROM stage_inputs WHERE zone=? AND port=?" (car key) (cadr key)))
     ((decisions) (sql "DELETE FROM stage_decisions WHERE id=?" key))
     ((renders) (sql "DELETE FROM stage_renders WHERE viewer=? AND zone=?" (car key) (cadr key)))))
 
@@ -1070,11 +1292,11 @@
                          (call-with-values
                            (lambda () (row-changes (assq-ref old table) (assq-ref new table)))
                            (lambda (deleted upserts) (list table deleted upserts))))
-                       '(participants meta zones layout routes decisions renders))))
+                       '(participants meta zones layout routes inputs decisions renders))))
     (define (deletions table) (filter-map (lambda (key) (delete-statement table key)) (cadr (assq table changes))))
     (define (upserts table) (map (lambda (row) (upsert-statement table row)) (caddr (assq table changes))))
-    (append (append-map deletions '(decisions renders routes layout zones))
-            (append-map upserts '(participants meta zones layout routes decisions renders)))))
+    (append (append-map deletions '(inputs decisions renders routes layout zones))
+            (append-map upserts '(participants meta zones layout routes inputs decisions renders)))))
 
 (define semantic-budget 524288)
 (define encoded-snapshot-budget 786432)
@@ -1091,11 +1313,13 @@
     (case table
       ((participants) (+ (text (assq-ref row 'id)) (text (or (assq-ref row 'session) "")) (text (assq-ref row 'origin)) 16))
       ((zones) (+ (text (assq-ref row 'id)) (text (assq-ref row 'participant))
-                  (json-size (assq-ref row 'data)) (json-size (assq-ref row 'inputs)) (json-size (assq-ref row 'outputs)) 64))
+                  (json-size (assq-ref row 'data)) (json-size (assq-ref row 'outputs)) 64))
       ((layout) (+ (text (car row)) 48))
       ((routes) (+ (text (assq-ref row 'id)) (text (car (assq-ref row 'from))) (text (cadr (assq-ref row 'from)))
                    (text (car (assq-ref row 'to))) (text (cadr (assq-ref row 'to)))
-                   (if (assq-ref row 'last) (json-size (assq-ref row 'last)) 0) 32))
+                   (if (assq-ref row 'last) (json-size (assq-ref row 'last)) 0)
+                   (text (or (assq-ref row 'reason) "")) 40))
+      ((inputs) (+ (text (car row)) (text (cadr row)) (text (caddr row)) (json-size (cadddr row)) 32))
       ((decisions) (+ (text (assq-ref row 'id)) (text (assq-ref row 'participant)) (text (assq-ref row 'question))
                       (json-size (list->vector (assq-ref row 'options))) (text (or (assq-ref row 'answer) "")) 48))
       ((renders) (+ (text (assq-ref row 'viewer)) (text (assq-ref row 'zone)) (report-bytes row) 96))
@@ -1112,7 +1336,7 @@
                                            (if (and b (same-row? (cdr b) (cdr e))) 0
                                                (- (row-bytes table (cdr e)) (if b (row-bytes table (cdr b)) 0)))))
                                        n)))))
-                  '(participants zones layout routes decisions renders)))))
+                  '(participants zones layout routes inputs decisions renders)))))
 
 (define (stage-save! path before after extra)
   (database-call path (append (stage-change-statements before after) extra) #:transaction? #t))
@@ -1135,11 +1359,12 @@
   (let* ((results (database-call path
                     (list (sql-query "SELECT id,kind,session,origin,retired FROM stage_participants ORDER BY rowid")
                           (sql-query "SELECT revision,epoch,locked,driver FROM stage_meta WHERE id=1")
-                          (sql-query "SELECT id,kind,data,revision,participant,access,inputs,outputs FROM stage_zones ORDER BY rowid")
+                          (sql-query "SELECT id,kind,data,revision,participant,access,outputs FROM stage_zones ORDER BY rowid")
                           (sql-query "SELECT zone,x,y,width,height FROM stage_layout ORDER BY rowid")
-                          (sql-query "SELECT id,from_zone,from_port,to_zone,to_port,last FROM stage_routes ORDER BY rowid")
+                          (sql-query "SELECT id,from_zone,from_port,to_zone,to_port,last,state,reason FROM stage_routes ORDER BY rowid")
                           (sql-query "SELECT id,participant,question,options,state,answer,answered_by FROM stage_decisions ORDER BY rowid")
-                          (sql-query "SELECT viewer,zone,revision,state,status,summary,errors,reported_at,art_width,art_height,art_source,art_bytes,art_sha256 FROM stage_renders ORDER BY rowid"))))
+                          (sql-query "SELECT viewer,zone,revision,state,status,summary,errors,reported_at,art_width,art_height,art_source,art_bytes,art_sha256 FROM stage_renders ORDER BY rowid")
+                          (sql-query "SELECT zone,port,route,value FROM stage_inputs ORDER BY rowid"))))
          (rows (lambda (n) (vector->list (list-ref results n))))
          (meta (rows 1)))
     (if (null? meta)
@@ -1151,15 +1376,19 @@
                (same-lease? (and driver (equal? driver (stage-driver prior)) (= epoch (stage-epoch prior)))))
           (make-stage (stage-generation prior) (vector-ref m 0)
             (map (lambda (r)
-                   `((id . ,(vector-ref r 0)) (kind . ,(vector-ref r 1)) (data . ,(parse (vector-ref r 2)))
-                     (revision . ,(vector-ref r 3)) (participant . ,(vector-ref r 4))
-                     (access . ,(string->symbol (vector-ref r 5)))
-                     (inputs . ,(parse (vector-ref r 6))) (outputs . ,(parse (vector-ref r 7)))))
+                   (let ((mine (filter (lambda (i) (equal? (vector-ref r 0) (vector-ref i 0))) (rows 7))))
+                     `((id . ,(vector-ref r 0)) (kind . ,(vector-ref r 1)) (data . ,(parse (vector-ref r 2)))
+                       (revision . ,(vector-ref r 3)) (participant . ,(vector-ref r 4))
+                       (access . ,(string->symbol (vector-ref r 5)))
+                       (inputs . ,(map (lambda (i) (cons (vector-ref i 1) (parse (vector-ref i 3)))) mine))
+                       (providers . ,(map (lambda (i) (cons (vector-ref i 1) (vector-ref i 2))) mine))
+                       (outputs . ,(parse (vector-ref r 6))))))
                  (rows 2))
             (map (lambda (r) (list (vector-ref r 0) (vector-ref r 1) (vector-ref r 2) (vector-ref r 3) (vector-ref r 4))) (rows 3))
             (map (lambda (r)
                    `((id . ,(vector-ref r 0)) (from . ,(list (vector-ref r 1) (vector-ref r 2)))
                      (to . ,(list (vector-ref r 3) (vector-ref r 4)))
+                     (state . ,(string->symbol (vector-ref r 6))) (reason . ,(null->false (vector-ref r 7)))
                      (last . ,(and (string? (vector-ref r 5)) (parse (vector-ref r 5))))))
                  (rows 4))
             (= 1 (vector-ref m 2)) (and same-lease? driver) epoch
@@ -1197,7 +1426,7 @@ Each open starts a new generation, clears any lease and advances the epoch."
     (when path
       (stage-database-init! path)
       (let* ((persisted (stage-load path (store-stage store) #f))
-             (fresh (stage-load path (store-stage store) #t))
+             (fresh (revalidate-all (stage-load path (store-stage store) #t)))
              (existing? (not (eq? persisted (store-stage store)))))
         (set-store-stage! store fresh)
         (set-store-bytes! store (stage-semantic-bytes #f fresh))

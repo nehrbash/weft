@@ -144,6 +144,49 @@ MCP accepts the host's look data as `zones[].render.viewers[]` or the core `zone
 bytes under `base64` or `png`. When the host sends no `render_seq`, MCP derives one from each viewer's
 revision, state, status and artifact hash, so a render report alone wakes `wait`.
 
+## Linked views
+
+Routes are one hop. `act` (owner) and `stage-emit!` (agent) share one typed,
+atomic delivery: the value is coerced for every active route leaving that
+output port, each target input is updated in one transaction, and a target's
+own outputs are never emitted, so links never cascade and cycles are harmless.
+A value that fails on any active route refuses the whole emission and names the
+route; nothing is partly delivered.
+
+`stage-emit! ZONE PORT VALUE [EXPECTED-REVISION]` is the agent's emit. It is
+queued like other sandbox stage writes and needs a verified participant who is
+the zone's writer (the author, or anyone when the zone is `shared`); an
+anonymous caller or a non-writer is refused. It does not need or change the
+driving lease, which governs arrangement, not content. `EXPECTED-REVISION` is
+the zone's revision from `look`; a mismatch is refused `stale-revision`. A
+refused emit surfaces in the evaluation's `output` and makes its status
+`error`; read the result on the next call.
+
+A table's `selection` (index) output and a derived `row` output (a record keyed
+by column name, available only when column names are unique) feed an
+inspector's `value` input as `table.row -> inspector.value`. Changing a table's
+rows or columns clears its selection and the derived row output, and the
+delivered value downstream; the same index is never reinterpreted as a fresh
+selection.
+
+A route whose field schemas stop matching after a content change stays in the
+route list but is inactive with a reason, and reactivates once compatible.
+Invalidating a route deletes only the inputs it provided.
+
+Snapshot routes carry `state` (`active` or `inactive`) and `reason` (a string
+when inactive, otherwise null). Each zone port carries `fields` (null, or a list
+of `{name, type, required}` describing a record port), `available` (boolean)
+and `reason` (a string when unavailable, otherwise null). The derived `row`
+output on a table is not directly emittable: `stage-emit!` on it is refused.
+Public `inputs` keep their current value shape.
+
+Each target input (zone, port) has one current provider route: a later
+delivery replaces it, and disconnect or invalidation clears only values that
+route provided, so unrelated fan-in values stay. Publishing a zone clears its
+routed inputs, so new content wins until the next delivery. Concurrent writers
+are last-write-wins in host order. Clearing removes the input or output; it
+never emits null.
+
 ## Participant channel
 
 Participants are never the owner channel. `weft connect-workspace` sends
