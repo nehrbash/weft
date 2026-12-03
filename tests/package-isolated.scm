@@ -5,7 +5,7 @@
 (define old-runtime (getenv "XDG_RUNTIME_DIR"))
 (define old-state (getenv "XDG_STATE_HOME"))
 (define child #f)
-(define socket-path (string-append directory "/runtime/weft/room.sock"))
+(define socket-path (string-append directory "/runtime/weft/isolated.sock"))
 (define (start!)
   (set! child (spawn program (list program "workspace-daemon")))
   (let loop ((remaining 250))

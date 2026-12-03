@@ -8,7 +8,7 @@ to the workspace host. A local daemon shares them across client connections.
 Define or redefine functions in later calls, or load an extension with
 `(primitive-load "/absolute/path/extension.scm")`. Existing values remain
 available. `workspace-help`, `workspace-state` and `procedure-documentation`
-provide discovery; `room-help` and `room-state` remain compatibility aliases.
+provide discovery.
 Pass a topic, such as `(workspace-help 'collaboration)`, for focused help.
 MCP replies default to compact text with status, generation and the unescaped
 Scheme result. Set the tool argument `format` to `record` for the full response
@@ -416,9 +416,12 @@ private temporary directory, and isolated process/network namespaces. It has no
 home directory, owner token, session bus, or host workspace socket. Evaluation
 has allocation and time limits; the worker has a 1 GiB address-space ceiling.
 The host broker stores explicit definitions, values and zones under
-`$XDG_STATE_HOME/weft/room.scm` (default `~/.local/state/weft/room.scm`).
-The `room-daemon`, `connect-room`, and `room-eval` commands remain aliases.
-Both spellings use `room.sock` and `room.scm` to share existing state.
+`$XDG_STATE_HOME/weft/workspace.scm` (default `~/.local/state/weft/workspace.scm`).
+Its socket is `isolated.sock`; the trusted endpoint uses `workspace.sock`.
+On startup, `room.scm` is copied through Turso into the new database if absent.
+The original database remains as a recovery backup. Migration refuses to run
+while an older daemon holds `room.sock.lock`. Relaunch MCP clients after the
+daemon upgrade so their bridges connect to `isolated.sock`.
 Ordinary definitions survive connections but not worker restarts.
 
 Load `elisp/weft.el` and run `M-x weft-console`. The Guix package installs it

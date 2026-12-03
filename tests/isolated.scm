@@ -2,8 +2,8 @@
              (srfi srfi-64) (ice-9 rdelim))
 (test-begin "isolated")
 (define runner (test-runner-current))
-(define directory (mkdtemp "/tmp/weft-room-test-XXXXXX"))
-(define socket-path (string-append directory "/room.sock"))
+(define directory (mkdtemp "/tmp/weft-workspace-test-XXXXXX"))
+(define socket-path (string-append directory "/workspace.sock"))
 (define state-path (string-append directory "/state.scm"))
 (define token-path (string-append directory "/token"))
 (define token (make-string 64 #\a))
@@ -24,7 +24,7 @@
   (let loop ((remaining 250))
     (unless (and (file-exists? socket-path)
                  (catch #t (lambda () (remote-evaluate socket-path "#t") #t) (lambda _ #f)))
-      (when (zero? remaining) (error "Room did not start"))
+      (when (zero? remaining) (error "Workspace did not start"))
       (usleep 20000) (loop (- remaining 1)))))
 (define (stop!)
   (when child (kill child SIGTERM) (waitpid child) (set! child #f)))
@@ -43,9 +43,9 @@
             (value "(saved-cas! 'stock 20 8)")
             (value "(saved-ref 'stock)")))
     (test-equal "shared live definitions" 9 (begin (evaluate "(define x 9)") (value "x")))
-    (test-equal "room formatting avoids string assembly boilerplate" "5/5"
+    (test-equal "workspace formatting avoids string assembly boilerplate" "5/5"
       (value "(format #f \"~a/~a\" 5 5)"))
-    (test-equal "room formatting output stays captured" "5/5"
+    (test-equal "workspace formatting output stays captured" "5/5"
       (assq-ref (evaluate "(format #t \"~a/~a\" 5 5)") 'output))
     (test-assert "invalid metric explains its shape"
       (string-contains (assq-ref (evaluate "(zone-set! 'counts 'metric '((passed . 5)))") 'value)
@@ -53,7 +53,7 @@
     (for-each
       (lambda (code)
         (let ((reply (remote-evaluate socket-path code #:seconds 0.2)))
-          (test-equal "blocking wait is rejected instead of holding the room" 'error
+          (test-equal "blocking wait is rejected instead of holding the workspace" 'error
             (assq-ref reply 'status))
           (test-assert "blocking wait explains how peers can proceed"
             (string-contains (assq-ref reply 'value) "wait outside evaluate"))))
@@ -86,17 +86,17 @@
     (value "(saved-set! 'durable 17)")
     (value "(zone-set! 'status 'text \"ready\")")
     (value "(zone-set! 'count 'metric 17)")
-    (test-equal "room messages need no effect approval" "()"
+    (test-equal "workspace messages need no effect approval" "()"
       (assq-ref (evaluate "(message-post! 'claude 'codex \"API ready\")") 'proposals))
-    (test-equal "room direct data lookup" 17 (value "(saved-ref 'durable)"))
-    (test-equal "room direct zone lookup" "ready" (value "(zone-ref 'status)"))
+    (test-equal "workspace direct data lookup" 17 (value "(saved-ref 'durable)"))
+    (test-equal "workspace direct zone lookup" "ready" (value "(zone-ref 'status)"))
     (evaluate "(effect-propose! 'notify \"pending across restart\")")
     (stop!) (start!)
     (test-equal "isolated state survives restart" 17 (value "durable"))
     (test-equal "conditional update survives broker restart" 10 (value "(saved-ref 'stock)"))
-    (test-equal "room inbox survives restart" '((1 claude "API ready"))
+    (test-equal "workspace inbox survives restart" '((1 claude "API ready"))
       (value "(message-inbox 'codex)"))
-    (test-equal "room reply keeps message cursor" 2
+    (test-equal "workspace reply keeps message cursor" 2
       (value "(message-post! 'codex 'claude \"Tests ready\")"))
     (test-equal "isolated zones preserve order across restart" '((count metric 17) (status text "ready")) (value "(zone-list)"))
     (test-assert "broker generation changes across restart"
@@ -117,7 +117,7 @@
     (test-equal "archive removes decided proposal" 'ok (assq-ref (owner 'archive 1) 'status)))
   stop!)
 (for-each (lambda (name) (delete-file (string-append directory "/" name)))
-          '("state.scm" "token" "room.sock.lock"))
+          '("state.scm" "token" "workspace.sock.lock"))
 (system* "rm" "-rf" directory)
 (test-end "isolated")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

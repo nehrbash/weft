@@ -23,14 +23,6 @@
 (test-equal "help binding matches host API"
             (workspace-help workspace)
             (value "(workspace-help)"))
-(test-assert "room procedures are quiet aliases"
-  (and (eq? make-room make-workspace)
-       (eq? room-evaluate workspace-evaluate)
-       (eq? room-help workspace-help)
-       (eq? room-state workspace-state)
-       (value "(and (eq? room-help workspace-help) (eq? room-state workspace-state))")))
-(test-equal "legacy evaluator accepts canonical workspace" "42"
-            (assq-ref (room-evaluate workspace "application-value") 'value))
 (test-assert "all job bindings are callable"
   (value "(not (memq #f (map procedure? (list job-start job-list job-status job-wait job-cancel job-forget))))"))
 (test-equal "workspace starts with no jobs" '() (value "(job-list)"))
@@ -76,9 +68,9 @@
 (evaluate "(event-off! 'fixture) (event-emit! 'fixture #f)")
 (workspace-tick! workspace)
 (test-equal "removed hook stops dispatch" 2 (value "seen"))
-(define other (make-room))
+(define other (make-workspace))
 (test-equal "legacy constructor creates isolated workspace" 'error
-            (assq-ref (room-evaluate other "saved") 'status))
+            (assq-ref (workspace-evaluate other "saved") 'status))
 (test-assert "initialization errors propagate"
   (catch 'fixture
     (lambda ()

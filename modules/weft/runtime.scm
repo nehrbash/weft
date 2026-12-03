@@ -11,7 +11,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (ice-9 match)
   #:export (make-workspace workspace-evaluate workspace-help workspace-state
-            workspace-close workspace-tick! make-room room-evaluate room-help room-state))
+            workspace-close workspace-tick!))
 
 (define-record-type <workspace>
   (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence)
@@ -99,8 +99,6 @@
         (let ((help (workspace-help workspace)))
           (if topic (or (assq-ref help topic)
                         (error "Unknown help topic; choose one of" (map car help))) help))))
-    (bind 'room-state (module-ref module 'workspace-state))
-    (bind 'room-help (module-ref module 'workspace-help))
     (install-advice-bindings! (workspace-advice workspace) module)
     (bind 'command-invoke
       (lambda (name . arguments)
@@ -402,8 +400,3 @@
                 (zones . ,(encode-data (workspace-zones workspace)))
                 (advice . ,(encode-data (vector-ref (workspace-advice workspace) 0)))
                 (effects . ,(encode-data (workspace-effects workspace)))) '())))))
-
-(define make-room make-workspace)
-(define room-evaluate workspace-evaluate)
-(define room-help workspace-help)
-(define room-state workspace-state)

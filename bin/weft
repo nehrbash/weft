@@ -9,7 +9,7 @@
 (define framed?
   (match arguments
     (() #t)
-    (((or "standalone" "connect" "connect-workspace" "connect-room"
+    (((or "standalone" "connect" "connect-workspace"
           "acp" "agent-bridge") . _) #t)
     (("agent" "request" . _) #t)
     (_ #f)))

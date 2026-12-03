@@ -1,4 +1,4 @@
-(use-modules (weft cli) (weft daemon) (weft acp-transport) (ice-9 popen) (ice-9 rdelim)
+(use-modules (weft cli) (weft daemon) (weft state) (weft database) (weft acp-transport) (ice-9 popen) (ice-9 rdelim)
              (ice-9 ftw) (json) (srfi srfi-64))
 
 (test-begin "cli")
@@ -7,7 +7,7 @@
 (define directory (mkdtemp "/tmp/weft-cli-XXXXXX"))
 (define runtime (getenv "XDG_RUNTIME_DIR"))
 (define state (getenv "XDG_STATE_HOME"))
-(define socket-path (string-append directory "/weft/room.sock"))
+(define socket-path (string-append directory "/weft/isolated.sock"))
 (define child #f)
 
 (define* (start! command #:optional (path socket-path))
@@ -92,10 +92,35 @@
     (setenv "XDG_RUNTIME_DIR" directory)
     (setenv "XDG_STATE_HOME" directory))
   (lambda ()
+    (mkdir (string-append directory "/weft") #o700)
+    (let* ((previous (string-append directory "/weft/room.scm"))
+           (pending (string-append directory "/weft/workspace.scm.migrating"))
+           (snapshot '((version . 1) (next . 1) (saved (migrated . (quote 37)))
+                       (zones) (advice) (effects))))
+      (write-state! previous snapshot)
+      (test-assert "migration fixture has committed WAL data"
+        (positive? (stat:size (stat (string-append previous "-wal")))))
+      (write-state! pending '((incomplete . #t)))
+      (let ((lock (open-file (string-append directory "/weft/room.sock.lock") "w")))
+        (flock lock LOCK_EX)
+        (test-assert "migration refuses an active legacy daemon"
+          (catch #t (lambda () (main '("workspace-daemon")) #f) (lambda _ #t)))
+        (test-assert "busy legacy daemon leaves canonical state absent"
+          (not (file-exists? (string-append directory "/weft/workspace.scm"))))
+        (close-port lock))
+      (database-close! pending)
+      ((@@ (weft cli) prepare-workspace!))
+      ((@@ (weft cli) migrate-workspace-state!))
+      (test-equal "migration preserves WAL snapshot and retries pending copy" snapshot
+        (read-state (string-append directory "/weft/workspace.scm")))
+      (database-close! (string-append directory "/weft/workspace.scm"))
+      (test-assert "migration retains original database" (file-exists? previous)))
     (start! "workspace-daemon")
+    (test-equal "migrated snapshot is available through workspace CLI" 37
+      (evaluate "workspace-eval" "(saved-ref 'migrated)"))
     (evaluate "workspace-eval" "(saved-set! 'cli-value 42)")
-    (test-equal "legacy evaluation shares canonical daemon state" 42
-      (evaluate "room-eval" "(saved-ref 'cli-value)"))
+    (test-equal "workspace evaluation shares daemon state" 42
+      (evaluate "workspace-eval" "(saved-ref 'cli-value)"))
     (test-assert "collaboration help names the configured endpoint"
       (string-contains (evaluate "workspace-eval" "(workspace-help 'collaboration)")
                        "weft-workspace"))
@@ -115,10 +140,9 @@
       (test-equal "legacy manual reject remains compatible" 0
         (car (run '("owner" "reject" "2" "(notify \"Legacy rejection\")")))))
     (bridge "connect-workspace")
-    (bridge "connect-room")
     (stop!)
-    (start! "room-daemon")
-    (test-equal "legacy daemon recovers canonical saved state" 42
+    (start! "workspace-daemon")
+    (test-equal "restart preserves canonical state instead of reimporting legacy backup" 42
       (evaluate "workspace-eval" "(saved-ref 'cli-value)"))
     (evaluate "workspace-eval" "(message-post! 'codex 'claude \"review ready\")")
     (let ((reply (run '("wait" "--workspace" "claude" "0" "5"))))
