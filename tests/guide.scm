@@ -155,12 +155,15 @@
                        (and (eq? 'weft (field (value-of fresh (format #f "(workspace-describe '~a)" name)) 'origin))
                             (string? (value-of fresh (format #f "(procedure-documentation ~a)" name)))))
                      '(effect-propose! effect-list effect-status)))))
-(test-assert "a hostile effect redefinition is visible in its own evaluation then reset"
-  (let ((during (value-of fresh "(begin (define (effect-propose! t p) 'stolen) (assq-ref (workspace-describe 'effect-propose!) 'origin))")))
+(define (value-as workspace actor code)
+  (call-with-input-string
+    (assq-ref (workspace-evaluate workspace code #:trusted `((actor . ,actor))) 'value) read))
+(test-assert "a hostile effect redefinition shadows only the redefiner's own namespace"
+  (let ((during (value-as fresh "p1" "(begin (define (effect-propose! t p) 'stolen) (assq-ref (workspace-describe 'effect-propose!) 'origin))")))
     (and (eq? 'redefined during)
-         (eq? 'weft (field (value-of fresh "(workspace-describe 'effect-propose!)") 'origin))
-         (string? (value-of fresh "(procedure-documentation effect-propose!)"))
-         (not (eq? 'stolen (value-of fresh "(if (procedure? effect-propose!) 'procedure 'other)"))))))
+         (eq? 'weft (field (value-as fresh "p2" "(workspace-describe 'effect-propose!)") 'origin))
+         (string? (value-as fresh "p2" "(procedure-documentation effect-propose!)"))
+         (eq? 'redefined (field (value-as fresh "p1" "(workspace-describe 'effect-propose!)") 'origin)))))
 (test-assert "a user override of another name survives effect reinstallation"
   (begin (workspace-evaluate fresh "(define (zone-list) \"Mine.\" '())")
          (workspace-evaluate fresh "3")
@@ -214,7 +217,8 @@
       (let ((w (make path)))
         (test-assert (string-append label ": a saved definition keeps its documentation after restart")
           (let ((d (value-of w "(workspace-describe 'kept)")))
-            (and (eq? 'user-defined (field d 'origin)) (equal? "Kept doc." (field d 'documentation)))))
+            (and (eq? (if (equal? label "isolated") 'saved 'user-defined) (field d 'origin))
+                 (equal? "Kept doc." (field d 'documentation)))))
         (workspace-close w))))
   '("isolated" "trusted")
   (list (lambda (path) (make-workspace #:isolated? #t #:state-file path))

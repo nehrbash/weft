@@ -25,12 +25,17 @@
                       (apply values results))))
                  ((around) (apply procedure next arguments))))))))))
 
-(define (install-advice-bindings! registry module)
+(define* (install-advice-bindings! registry module #:key handlers guard removed)
   (module-define! module 'advice-add!
     (lambda (name target kind command)
+      (when guard (guard "advice-add!"))
       (unless (and (symbol? name) (symbol? target) (symbol? command)
                    (memq kind '(before after around)))
         (error "Expected advice name, target, before/after/around, and command symbol"))
+      (when handlers
+        (let ((variable (module-variable handlers command)))
+          (unless (and variable (variable-bound? variable))
+            (error "An advice handler must be a saved definition or built-in; define it with saved-define!:" command))))
       (let ((entries (vector-ref registry 0)))
         (when (and (not (assq name entries)) (>= (length entries) 128))
           (error "Advice limit reached"))
@@ -39,6 +44,8 @@
       name))
   (module-define! module 'advice-remove!
     (lambda (name)
+      (when guard (guard "advice-remove!"))
+      (when removed (removed name))
       (vector-set! registry 0 (alist-delete name (vector-ref registry 0))) #t))
   (module-define! module 'advice-list
     (lambda () (map list-copy (vector-ref registry 0)))))

@@ -43,7 +43,7 @@
                   "--setenv" "GUILE_LOAD_COMPILED_PATH"
                   (string-join (store-paths %load-compiled-path) ":")
                   guile "--no-auto-compile" "-c"
-                  "(use-modules (weft daemon)) (setrlimit 'as 1073741824 1073741824) (setrlimit 'core 0 0) (serve-workspace \"/run/weft/worker.sock\" #:isolated? #t #:external-persistence? #t #:source-limit 8388608)"))))
+                  "(use-modules (weft daemon)) (setrlimit 'as 1073741824 1073741824) (setrlimit 'core 0 0) (serve-workspace \"/run/weft/worker.sock\" #:isolated? #t #:trusted-actor? #t #:external-persistence? #t #:source-limit 8388608)"))))
 
 (define (valid-payload? type payload)
   (define (strings? value)
@@ -104,6 +104,10 @@
                  (zero? (logand #o077 (stat:perms (stat token-file)))))
       (error "Invalid workspace snapshot or private owner token"))
     (effects-database-init! state-file)
+    (database-call state-file
+      (list (sql "CREATE TABLE IF NOT EXISTS shared_functions (owner TEXT NOT NULL REFERENCES stage_participants(id), name TEXT NOT NULL, first_shared_at INTEGER NOT NULL, PRIMARY KEY(owner, name))")
+            (sql "DELETE FROM shared_functions"))
+      #:transaction? #t)
     (define persisted-effects (effects-load state-file))
     (define known-participants
       (map (lambda (p) (assoc-ref p "id")) (vector->list (assoc-ref (stage-store-snapshot stage) "participants"))))
@@ -147,33 +151,57 @@
     ;; Lock order is write-lock then state-lock; never call save! while holding state-lock.
     (define stopping? #f)
     (define closed? #f)
+    ;; Rows are (owner name first-shared-at); the worker's registry is rebuilt from them each evaluation.
+    (define ledger '())
+    (define persisted-ledger '())
+    (define (ledger-statements before after)
+      (append
+        (filter-map (lambda (row)
+                      (and (not (member row after))
+                           (sql "DELETE FROM shared_functions WHERE owner=? AND name=?" (car row) (cadr row))))
+                    before)
+        (filter-map (lambda (row)
+                      (and (not (member row before))
+                           (sql "INSERT OR IGNORE INTO shared_functions(owner,name,first_shared_at) VALUES(?,?,?)"
+                                (car row) (cadr row) (caddr row))))
+                    after)))
     (define (save!)
-      "Commit the blob and stage_effects rows in one transaction."
+      "Commit the blob, stage_effects and shared_functions rows in one transaction."
       (with-mutex write-lock
         (unless closed?
           (let* ((data (with-mutex state-lock (copy-tree snapshot)))
-                 (effects (assq-ref data 'effects)))
+                 (effects (assq-ref data 'effects))
+                 (rows (with-mutex state-lock ledger)))
             (state-database! state-file)
             (database-call state-file
               (cons (state-write-sql (alist-delete 'effects data))
-                    (effects-statements persisted-effects effects))
+                    (append (effects-statements persisted-effects effects)
+                            (ledger-statements persisted-ledger rows)))
               #:transaction? #t)
-            (set! persisted-effects effects)))))
+            (set! persisted-effects effects)
+            (set! persisted-ledger rows)))))
     (define (commit! mutate)
       "Apply MUTATE and persist it; if persistence fails, memory is restored to the pre-mutation state."
       (with-mutex write-lock
-        (let ((before (with-mutex state-lock (cons (copy-tree snapshot) effects-revision))))
+        (let ((before (with-mutex state-lock (list (copy-tree snapshot) effects-revision ledger))))
           (catch #t
             (lambda () (let ((value (with-mutex state-lock (mutate)))) (save!) value))
             (lambda args
               (with-mutex state-lock
                 (set! snapshot (car before))
-                (set! effects-revision (cdr before)))
+                (set! effects-revision (cadr before))
+                (set! ledger (caddr before)))
               (apply throw args))))))
     (define (result value)
       `((generation . ,generation) (status . ok) (value . ,(object->string value))
         (output . "") (truncated . #f)))
+    ;; Advice whose handler no longer resolves stays stored until it is removed or the next restart heals it.
+    (define unreplayed-advice '())
     (define (start!)
+      (with-mutex write-lock
+        (database-call state-file (list (sql "DELETE FROM shared_functions")) #:transaction? #t)
+        (with-mutex state-lock (set! ledger '()))
+        (set! persisted-ledger '()))
       (set! worker (assq-ref (job-start manager (worker-argv directory)) 'id))
       (let loop ((remaining 250))
         (unless (and (file-exists? worker-socket)
@@ -185,23 +213,23 @@
           (when (zero? remaining) (error "Isolated worker did not become ready"))
           (usleep 20000)
           (loop (- remaining 1))))
-      (for-each
-        (lambda (entry)
-          (let ((reply (remote-evaluate worker-socket
-                         (object->string `(saved-define! ',(car entry) ',(cdr entry))))))
-            (unless (eq? 'ok (assq-ref reply 'status))
-              (error "Saved definition failed in isolated worker" (car entry)))))
-        (assq-ref snapshot 'saved))
+      (let ((reply (remote-evaluate worker-socket "#t"
+                     #:recover (object->string (with-mutex state-lock (assq-ref snapshot 'saved))))))
+        (unless (eq? 'ok (assq-ref reply 'status))
+          (error "Saved definitions could not be recovered in the isolated worker")))
       (for-each
         (match-lambda
           ((name type data)
            (remote-evaluate worker-socket (object->string `(zone-set! ',name ',type ',data)))))
         (reverse (assq-ref snapshot 'zones)))
+      (set! unreplayed-advice '())
       (for-each
         (match-lambda
-          ((name target kind command)
-           (remote-evaluate worker-socket
-             (object->string `(advice-add! ',name ',target ',kind ',command)))))
+          ((and entry (name target kind command))
+           (let ((reply (remote-evaluate worker-socket
+                          (object->string `(advice-add! ',name ',target ',kind ',command)))))
+             (unless (eq? 'ok (assq-ref reply 'status))
+               (set! unreplayed-advice (cons entry unreplayed-advice))))))
         (reverse (or (assq-ref snapshot 'advice) '())))
       (false-if-exception (sync-stage!)))
     (define (sync-stage!)
@@ -341,7 +369,25 @@
                 (with-mutex state-lock (set! background (cons thread background))))
               (run-effect! id (assq-ref proposal 'type) (assq-ref proposal 'payload))))
         (with-mutex state-lock (copy-data (or (assv-ref (assq-ref snapshot 'effects) id) proposal)))))
-    (define (worker-evaluate code seconds)
+    (define (trusted-request participant)
+      "Private worker context: the verified actor, retired peers and the host's shared-function directory."
+      (let* ((participants (vector->list (assoc-ref (stage-store-snapshot stage) "participants")))
+             (retired (filter-map (lambda (p) (and (assoc-ref p "retired") (assoc-ref p "id"))) participants)))
+        (with-mutex state-lock
+          (set! ledger (filter (lambda (row) (not (member (car row) retired))) ledger))
+          `(,@(if participant `((actor . ,participant)) '())
+            (retired . ,(list->vector (if (> (length retired) 128) (list-head (reverse retired) 128) retired)))
+            (dormant-advice . ,(list->vector
+                                (map (match-lambda
+                                       ((name target kind command)
+                                        `((name . ,(symbol->string name)) (target . ,(symbol->string target))
+                                          (kind . ,(symbol->string kind)) (command . ,(symbol->string command)))))
+                                     unreplayed-advice)))
+            (directory . ,(list->vector
+                           (map (lambda (row) `((owner . ,(car row)) (name . ,(cadr row))
+                                                (first_shared_at . ,(caddr row))))
+                                ledger)))))))
+    (define (worker-evaluate code seconds trusted)
       (unless (and (string? code) (<= (string-length code) 131072))
         (error "Expected Scheme source up to 128 KiB"))
       (unless (and (real? seconds) (< 0 seconds) (<= seconds 50))
@@ -350,7 +396,7 @@
       (catch #t
         (lambda ()
           (call-with-time-limit (+ seconds 2)
-            (lambda () (remote-evaluate worker-socket code #:seconds seconds))
+            (lambda () (remote-evaluate worker-socket code #:seconds seconds #:trusted trusted))
             (lambda () (error "Isolated worker exceeded its deadline"))))
         (lambda args
           (job-cancel manager worker)
@@ -358,6 +404,19 @@
           (job-forget manager worker)
           (set! worker #f)
           (apply throw args))))
+    (define (retired-ids)
+      (filter-map (lambda (p) (and (assoc-ref p "retired") (assoc-ref p "id")))
+                  (vector->list (assoc-ref (stage-store-snapshot stage) "participants"))))
+    (define (retiring op thunk)
+      "Run THUNK; a retirement holds the write lock so no share commits for the retiree afterwards, then drops its rows."
+      (if (eq? op 'leave)
+          (with-mutex write-lock
+            (let ((reply (thunk)))
+              (commit! (lambda ()
+                         (let ((retired (retired-ids)))
+                           (set! ledger (filter (lambda (row) (not (member (car row) retired))) ledger)))))
+              reply))
+          (thunk)))
     (define* (control text #:key (allowed #f) (async? #f))
       (let* ((request (call-with-time-and-allocation-limits 1 16777216
                         (lambda () (json-string->scm text))))
@@ -369,16 +428,16 @@
          (when (and allowed (not (memq operation allowed)))
            (error "Operation is not served on the console socket"))
          (case operation
-           ((inspect) (result (with-mutex state-lock (copy-data snapshot))))
+           ((inspect) (result (with-mutex state-lock (append (copy-data snapshot) `((shared . ,(copy-tree ledger)))))))
            ((stage)
             (match arguments
               (((? symbol? op) . rest)
-               (json-result (apply stage-store-dispatch! stage driver op rest)))
+               (json-result (retiring op (lambda () (apply stage-store-dispatch! stage driver op rest)))))
               (_ (error "Expected a stage operation"))))
            ((stage-expect)
             (match arguments
               (((? string? expected) (? symbol? op) . rest)
-               (json-result (apply stage-store-dispatch-expect! stage expected driver op rest)))
+               (json-result (retiring op (lambda () (apply stage-store-dispatch-expect! stage expected driver op rest)))))
               (_ (error "Expected a stage generation and operation"))))
            ((stage-look)
             (match arguments
@@ -457,8 +516,10 @@
                     (known (find (lambda (p) (equal? id (assoc-ref p "id")))
                                  (vector->list (assoc-ref (stage-store-snapshot stage) "participants")))))
                (unless (and known (assoc-ref known "verified") (equal? credential (stage-session stage id)))
-                 (stage-store-dispatch! stage (owner-actor) 'join id credential
-                                        (format #f "~a" (or (assoc-ref context "owner") "broker"))))
+                 (let ((reply (stage-store-dispatch! stage (owner-actor) 'join id credential
+                                                     (format #f "~a" (or (assoc-ref context "owner") "broker")))))
+                   (unless (assoc-ref reply "ok")
+                     (error (format #f "Participant ~a was refused: ~a" id (assoc-ref reply "message"))))))
                id))
             (else #f)))
     (define (stage-session stage id)
@@ -472,14 +533,50 @@
         (lambda args
           `((generation . ,generation) (status . error) (value . ,(object->string args))
             (output . "") (truncated . #f)))))
+    (define (shared-name? name) (and (string? name) (<= 1 (string-length name) 128)))
+    (define (shared-definition? record)
+      (and (list? record) (shared-name? (assoc-ref record "name"))
+           (string? (assoc-ref record "doc")) (<= (string-length (assoc-ref record "doc")) 2048)))
+    (define (quarantine-record? record)
+      (and (list? record) (shared-name? (assoc-ref record "name"))
+           (string? (assoc-ref record "reason")) (<= (string-length (assoc-ref record "reason")) 1024)))
+    (define (shared-list value ok? limit)
+      "VALUE as a list of at most LIMIT OK? items; an absent field is empty and anything else refuses."
+      (let ((items (cond ((not value) '()) ((vector? value) (vector->list value)) ((list? value) value) (else #f))))
+        (unless (and items (<= (length items) limit) (every ok? items))
+          (error "Invalid isolated worker state"))
+        items))
+    (define (update-ledger! participant definitions withdrawn)
+      "Attribute shares to the verified PARTICIPANT; the worker names no owner."
+      (when (and (pair? definitions) (member participant (retired-ids)))
+        (error "Shared function refused: the participant was retired during the evaluation"))
+      (let* ((kept (filter (lambda (row) (not (and (equal? participant (car row)) (member (cadr row) withdrawn))))
+                           ledger))
+             (added (filter-map (lambda (d)
+                                  (let ((name (assoc-ref d "name")))
+                                    (and (not (find (lambda (row) (and (equal? participant (car row)) (equal? name (cadr row))))
+                                                    kept))
+                                         (list participant name (current-time)))))
+                                definitions))
+             (rows (append kept added)))
+        (when (or (> (length rows) 1024)
+                  (> (count (lambda (row) (equal? participant (car row))) rows) 32))
+          (error "Shared function limit exceeded: 32 per participant and 1024 in total"))
+        (set! ledger rows)))
     (define* (evaluate code seconds #:optional context)
-      (define participant (participant-of context))
+      (define participant #f)
+      (define pending '())
       (catch #t
         (lambda ()
+          (unless (string-prefix? "WEFT-OWNER " code) (set! participant (participant-of context)))
           (if (string-prefix? "WEFT-OWNER " code)
               (control (substring code 11))
               (let* ((reply (begin (ensure-worker!) (sync-stage!) (sync-effects! participant)
-                                   (worker-evaluate code seconds)))
+                                   (worker-evaluate code seconds (trusted-request participant))))
+                     (definitions (shared-list (assq-ref reply 'definitions) shared-definition? 64))
+                     (withdrawn (shared-list (assq-ref reply 'withdrawn) shared-name? 64))
+                     (advice-removed (shared-list (assq-ref reply 'advice-removed) shared-name? 128))
+                     (quarantined (shared-list (assq-ref reply 'quarantined) quarantine-record? 128))
                      (saved (decode-data (assq-ref reply 'saved)))
                      (zones (decode-data (assq-ref reply 'zones)))
                      (advice (decode-data (assq-ref reply 'advice)))
@@ -489,6 +586,7 @@
                      (stage-ops (if (assq-ref reply 'stage-ops) (decode-data (assq-ref reply 'stage-ops)) '()))
                      (stage-errors '())
                      (ids '()))
+                (set! pending (map (lambda (d) (assoc-ref d "name")) definitions))
                 (unless (and (list? saved) (<= (length saved) 128)
                              (every (lambda (entry) (and (pair? entry) (symbol? (car entry)))) saved)
                              (list? zones) (<= (length zones) 64)
@@ -497,6 +595,10 @@
                              (every (match-lambda ((type payload id) (and (exact-integer? id) (valid-payload? type payload)))
                                                   (_ #f))
                                     queued))
+                  (error "Invalid isolated worker state"))
+                (unless (and (or participant (null? definitions))
+                             (let ((names (append (map (lambda (d) (assoc-ref d "name")) definitions) withdrawn)))
+                               (= (length names) (length (delete-duplicates names)))))
                   (error "Invalid isolated worker state"))
                 (when (eq? 'ok (assq-ref reply 'status)) (check-effect-limits! queued))
                 (set! stage-errors (apply-stage-ops! participant stage-ops))
@@ -517,7 +619,13 @@
                 (check-effect-limits! effects)
                 (set-field! 'saved saved)
                 (set-field! 'zones zones)
-                (set-field! 'advice advice)
+                (set! unreplayed-advice
+                  (filter (lambda (entry) (not (member (symbol->string (car entry)) advice-removed))) unreplayed-advice))
+                (set-field! 'advice (append advice (filter (lambda (entry) (not (member entry advice))) unreplayed-advice)))
+                (update-ledger! participant
+                                (if (eq? 'ok (assq-ref reply 'status)) definitions '())
+                                (if (eq? 'ok (assq-ref reply 'status)) withdrawn
+                                    (append withdrawn (map (lambda (d) (assoc-ref d "name")) definitions))))
                 (for-each
                   (match-lambda
                     ((type payload)
@@ -531,7 +639,8 @@
                        (bump-effects!)
                        (set! ids (cons id ids))))) effects)))
                 (when refusal (set! stage-errors (append stage-errors (list refusal))))
-                (let ((filtered (filter (lambda (entry) (not (memq (car entry) '(saved zones advice effects stage-ops)))) reply)))
+                (let ((filtered (filter (lambda (entry) (not (memq (car entry) '(saved zones advice effects stage-ops definitions withdrawn advice-removed))))
+                                     reply)))
                   (append (if (null? stage-errors)
                               filtered
                               (map (lambda (entry)
@@ -543,6 +652,11 @@
                                    filtered))
                           `((proposals . ,(object->string (reverse ids)))))))))
         (lambda args
+          ;; The worker already replaced these closures; leaving the rows would keep the uncommitted code callable.
+          (when (pair? pending)
+            (with-mutex state-lock
+              (set! ledger (filter (lambda (row) (not (and (equal? participant (car row)) (member (cadr row) pending))))
+                                   ledger))))
           `((generation . ,generation) (status . error) (value . ,(object->string args))
             (output . "") (truncated . #f)))))
     (for-each (lambda (entry)

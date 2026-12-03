@@ -34,20 +34,95 @@ the evaluator can refuse privileged work rather than treat the caller as a named
              '(("verified" . #f)
                ("error" . "Participant credential could not be verified")))))))
 
+;; JSON arrays arrive as vectors; the Scheme side builds lists.
+(define (json-items value)
+  (cond ((vector? value) (vector->list value))
+        ((list? value) value)
+        (else #f)))
+
+(define (bounded-string? value limit)
+  (and (string? value) (<= 1 (string-length value) limit)))
+
+(define (decode-trusted value)
+  "Validated private context from the host's `trusted` request key, as symbol-keyed data.
+An absent key stays #f so host maintenance calls never prune the worker's shared registry;
+an explicit context without an actor is an anonymous caller. Anything malformed refuses the evaluation."
+  (define (field key) (and (list? value) (assoc-ref value key)))
+  (cond
+    ((not value) #f)
+    ((not (and (list? value) (every pair? value))) (error "Invalid trusted context"))
+    (else
+     (let ((actor (field "actor"))
+           (retired (json-items (or (field "retired") '#())))
+           (dormant (json-items (or (field "dormant-advice") '#())))
+           (directory (json-items (or (field "directory") '#()))))
+       (unless (and (or (not actor) (bounded-string? actor 256))
+                    retired (<= (length retired) 128)
+                    (every (lambda (id) (bounded-string? id 256)) retired)
+                    dormant (<= (length dormant) 128)
+                    (every (lambda (record)
+                             (and (list? record) (every pair? record)
+                                  (every (lambda (key) (bounded-string? (assoc-ref record key) 128))
+                                         '("name" "target" "command"))
+                                  (member (assoc-ref record "kind") '("before" "after" "around"))))
+                           dormant)
+                    directory (<= (length directory) 1024)
+                    (every (lambda (record)
+                             (and (list? record)
+                                  (bounded-string? (assoc-ref record "owner") 256)
+                                  (bounded-string? (assoc-ref record "name") 128)
+                                  (exact-integer? (assoc-ref record "first_shared_at"))))
+                           directory))
+         (error "Invalid trusted context"))
+       (let ((owners (map (lambda (record) (assoc-ref record "owner")) directory)))
+         (unless (every (lambda (owner) (<= (count (lambda (o) (equal? o owner)) owners) 32)) owners)
+           (error "Invalid trusted context")))
+       `(,@(if actor `((actor . ,actor)) '())
+         (retired . ,retired)
+         ,@(if (null? dormant) '()
+               `((dormant-advice . ,(map (lambda (record)
+                                          (map (lambda (key) (cons (string->symbol key) (assoc-ref record key)))
+                                               '("name" "target" "kind" "command")))
+                                        dormant))))
+         (directory . ,(map (lambda (record)
+                              `((owner . ,(assoc-ref record "owner"))
+                                (name . ,(assoc-ref record "name"))
+                                (first_shared_at . ,(assoc-ref record "first_shared_at"))))
+                            directory)))))))
+
+(define (recover-workspace! workspace text)
+  "Restore the host's saved definitions; the runtime quarantines entries that cannot be restored."
+  (let ((saved (and (string? text) (call-with-input-string text read))))
+    (unless (and (list? saved) (every (lambda (entry) (and (pair? entry) (symbol? (car entry)))) saved))
+      (error "Invalid recovery data"))
+    ((module-ref (resolve-module '(weft runtime)) 'workspace-recover!) workspace saved)))
+
 (define (format-result result)
+  ;; A list of alists would encode as one JSON object, so these lists travel as arrays.
   (let ((status (assq-ref result 'status)))
     `((result . ,(acons 'status (symbol->string status)
-                            (alist-delete 'status result eq?))))))
+                            (map (lambda (entry)
+                                   (if (and (memq (car entry) '(definitions withdrawn quarantined advice-removed))
+                                            (list? (cdr entry)))
+                                       (cons (car entry) (list->vector (cdr entry)))
+                                       entry))
+                                 (alist-delete 'status result eq?)))))))
 
-(define (evaluate-request workspace request source-limit)
+(define (evaluate-request workspace request source-limit trusted-actor?)
   (catch #t
     (lambda ()
       (let* ((code (assoc-ref request "code"))
              (seconds (if (assoc "seconds" request)
                           (assoc-ref request "seconds") 30))
              (context (caller-context request code))
-             (result (cond ((and (procedure? workspace) context) (workspace code seconds context))
+             (trusted (and trusted-actor? (decode-trusted (assoc-ref request "trusted"))))
+             (recovered (and trusted-actor? (not (procedure? workspace)) (assoc "recover" request)
+                             (recover-workspace! workspace (assoc-ref request "recover"))))
+             (result (cond ((and (procedure? workspace) trusted) (workspace code seconds context trusted))
+                           ((and (procedure? workspace) context) (workspace code seconds context))
                            ((procedure? workspace) (workspace code seconds))
+                           (trusted (workspace-evaluate workspace code #:seconds seconds
+                                                        #:source-limit source-limit #:trusted trusted))
                            (else (workspace-evaluate workspace code #:seconds seconds #:source-limit source-limit))))
              (result (cond ((and context (assoc-ref context "verified"))
                             (acons 'participant (assoc-ref context "participant") result))
@@ -79,7 +154,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
 
 (define* (serve-workspace path #:key (initialize (lambda (module) #t)) state-file isolated?
                           external-persistence? evaluator agents console-path console-evaluator look
-                          (finalize (lambda () #t)) (source-limit 131072))
+                          trusted-actor? (finalize (lambda () #t)) (source-limit 131072))
   "Serve a live Guile workspace through the Rust transport."
   (let ((transport #f) (workspace #f) (stop-agents #f) (console #f) (console-thread #f)
         (agents (or agents
@@ -109,7 +184,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
               `((result . ,(agents))))
             (lambda (key . args)
               `((error . ,(format #f "Agent discovery failed: ~s ~s" key args)))))
-          (evaluate-request workspace request source-limit)))
+          (evaluate-request workspace request source-limit trusted-actor?)))
     (dynamic-wind
       (lambda () #t)
       (lambda ()
@@ -177,13 +252,16 @@ the evaluator can refuse privileged work rather than treat the caller as a named
     (or (assoc-ref reply "result")
         (error (assoc-ref reply "error")))))
 
-(define* (remote-evaluate path code #:key (seconds 30) credential expected-owner)
+(define* (remote-evaluate path code #:key (seconds 30) credential expected-owner trusted recover)
   "Evaluate in a shared workspace; disconnecting retains its state and jobs.
-CREDENTIAL, when a string, travels in the envelope for the host to verify."
+CREDENTIAL, when a string, travels in the envelope for the host to verify.
+TRUSTED is the host's private context for an isolated worker; a public socket ignores it."
   (let* ((reply (transport-request path
                   `((code . ,code) (seconds . ,seconds)
                     ,@(if (string? credential) `((credential . ,credential)) '())
-                    ,@(if (and (string? credential) (string? expected-owner)) `((expectedOwner . ,expected-owner)) '()))
+                    ,@(if (and (string? credential) (string? expected-owner)) `((expectedOwner . ,expected-owner)) '())
+                    ,@(if trusted `((trusted . ,trusted)) '())
+                    ,@(if recover `((recover . ,recover)) '()))
                   #:seconds 65))
          (result (assoc-ref reply "result")))
     (unless result (error (assoc-ref reply "error")))
@@ -191,4 +269,5 @@ CREDENTIAL, when a string, travels in the envelope for the host to verify."
            (let ((value (assoc-ref result (symbol->string key))))
              (cons key (if (eq? key 'status) (string->symbol value) value))))
          (filter (lambda (key) (assoc (symbol->string key) result))
-                 '(generation status value output truncated saved zones advice effects stage-ops proposals participant credential-error)))))
+                 '(generation status value output truncated saved zones advice effects stage-ops proposals participant credential-error
+                   definitions withdrawn quarantined advice-removed)))))

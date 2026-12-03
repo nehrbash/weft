@@ -102,5 +102,133 @@
     (for-each (lambda (name) (delete-file (string-append directory "/" name)))
               (scandir directory (lambda (name) (not (member name '("." ".."))))))
     (rmdir directory)))
+
+(define (serve-echo! socket trusted-actor?)
+  (force-output)
+  (let ((pid (primitive-fork)))
+    (when (zero? pid)
+      (catch #t
+        (lambda ()
+          (serve-workspace socket #:isolated? #t #:trusted-actor? trusted-actor?
+            #:evaluator (lambda (code seconds . rest)
+                          `((generation . "g") (status . ok) (output . "") (truncated . #f)
+                            (value . ,(object->string rest)))))
+          (primitive-exit 0))
+        (lambda args (write args (current-error-port)) (primitive-exit 1))))
+    (let loop ((remaining 100))
+      (unless (and (file-exists? socket)
+                   (catch #t (lambda () (remote-evaluate socket "#t") #t) (lambda args #f)))
+        (when (zero? remaining) (error "Echo daemon did not start"))
+        (usleep 20000)
+        (loop (- remaining 1))))
+    pid))
+
+(define (stop-echo! pid socket)
+  (kill pid SIGTERM)
+  (waitpid pid)
+  (when (file-exists? socket) (delete-file socket)))
+
+(let* ((echo-directory (mkdtemp "/tmp/weft-daemon-trusted-XXXXXX"))
+       (public (string-append echo-directory "/public.sock"))
+       (private (string-append echo-directory "/private.sock"))
+       (forged `(("actor" . "claude:forged") ("retired" . #("claude:victim"))
+                 ("directory" . #())))
+       (pids '()))
+  (dynamic-wind
+    (lambda ()
+      (set! pids (list (serve-echo! public #f) (serve-echo! private #t))))
+    (lambda ()
+      (test-equal "public socket ignores the trusted key"
+        "()" (assq-ref (remote-evaluate public "1" #:trusted forged) 'value))
+      (test-equal "private socket passes validated context as symbol-keyed data"
+        "(#f ((actor . \"claude:forged\") (retired \"claude:victim\") (directory)))"
+        (assq-ref (remote-evaluate private "1" #:trusted forged) 'value))
+      (test-equal "absent key stays absent so maintenance calls cannot prune"
+        "()" (assq-ref (remote-evaluate private "1") 'value))
+      (test-equal "private socket preserves dormant advice records"
+        "(#f ((retired) (dormant-advice ((name . \"ghost\") (target . \"workspace-evaluate\") (kind . \"before\") (command . \"missing\"))) (directory)))"
+        (assq-ref (remote-evaluate private "1"
+                    #:trusted '(("dormant-advice" . #((("name" . "ghost") ("target" . "workspace-evaluate")
+                                                       ("kind" . "before") ("command" . "missing")))))) 'value))
+      (test-error "private socket rejects malformed dormant advice" #t
+        (remote-evaluate private "1" #:trusted '(("dormant-advice" . #((("name" . "ghost")))))))
+      (test-equal "explicit context without an actor is anonymous"
+        "(#f ((retired) (directory)))"
+        (assq-ref (remote-evaluate private "1" #:trusted '(("retired" . #()) ("directory" . #()))) 'value))
+      (test-equal "directory records are flat owner/name/first_shared_at"
+        "(#f ((retired) (directory ((owner . \"a\") (name . \"f\") (first_shared_at . 7)))))"
+        (assq-ref (remote-evaluate private "1"
+                    #:trusted '(("directory" . #((("owner" . "a") ("name" . "f") ("first_shared_at" . 7))))))
+                  'value))
+      (for-each
+        (lambda (label trusted)
+          (test-error label #t (remote-evaluate private "1" #:trusted trusted)))
+        (list "non-string actor refused" "too many retired peers refused" "malformed directory record refused"
+              "directory above 32 per owner refused" "directory above 1024 total refused"
+              "non-integer first_shared_at refused" "overlong name refused")
+        (list '(("actor" . 7))
+              `(("retired" . ,(list->vector (map number->string (iota 129)))))
+              '(("directory" . #((("owner" . "a")))))
+              `(("directory" . ,(list->vector
+                                 (map (lambda (i) `(("owner" . "a") ("name" . ,(number->string i)) ("first_shared_at" . 1)))
+                                      (iota 33)))))
+              `(("directory" . ,(list->vector
+                                 (map (lambda (i) `(("owner" . ,(number->string (quotient i 32)))
+                                                    ("name" . ,(number->string i)) ("first_shared_at" . 1)))
+                                      (iota 1025)))))
+              '(("directory" . #((("owner" . "a") ("name" . "f") ("first_shared_at" . "7")))))
+              `(("directory" . #((("owner" . "a") ("name" . ,(make-string 129 #\x)) ("first_shared_at" . 1)))))))
+      (test-equal "private socket still serves after refused contexts"
+        "()" (assq-ref (remote-evaluate private "1") 'value)))
+    (lambda ()
+      (for-each (lambda (pid) (kill pid SIGTERM) (waitpid pid)) pids)
+      (for-each (lambda (name) (let ((f (string-append echo-directory "/" name))) (when (file-exists? f) (delete-file f))))
+                (or (scandir echo-directory (lambda (n) (not (member n '("." ".."))))) '()))
+      (rmdir echo-directory))))
+
+(define (serve-real! socket trusted-actor?)
+  (force-output)
+  (let ((pid (primitive-fork)))
+    (when (zero? pid)
+      (catch #t
+        (lambda () (serve-workspace socket #:isolated? #t #:external-persistence? #t #:trusted-actor? trusted-actor?)
+                   (primitive-exit 0))
+        (lambda args (write args (current-error-port)) (primitive-exit 1))))
+    (let loop ((remaining 100))
+      (unless (and (file-exists? socket)
+                   (catch #t (lambda () (remote-evaluate socket "#t") #t) (lambda args #f)))
+        (when (zero? remaining) (error "Isolated daemon did not start"))
+        (usleep 20000)
+        (loop (- remaining 1))))
+    pid))
+
+(let* ((real-directory (mkdtemp "/tmp/weft-daemon-recover-XXXXXX"))
+       (public (string-append real-directory "/public.sock"))
+       (private (string-append real-directory "/private.sock"))
+       (saved "((kept . (quote 7)) (car . (quote 1)) (broken . (+ undefined-variable 1)))")
+       (forged '(("actor" . "claude:forged") ("retired" . #()) ("directory" . #())))
+       (pids '()))
+  (dynamic-wind
+    (lambda () (set! pids (list (serve-real! public #f) (serve-real! private #t))))
+    (lambda ()
+      (remote-evaluate public "#t" #:recover saved #:trusted forged)
+      (test-equal "a public socket neither restores nor trusts the private fields" "#f"
+        (assq-ref (remote-evaluate public "(saved-ref 'kept)") 'value))
+      (test-equal "a public socket gives the forged actor no share authority" 'error
+        (assq-ref (remote-evaluate public "(define (f) \"d\" 1) (share! 'f)" #:trusted forged) 'status))
+      (remote-evaluate private "#t" #:recover saved)
+      (test-equal "the private socket restores the readable entry" "7"
+        (assq-ref (remote-evaluate private "(saved-ref 'kept)") 'value))
+      (test-equal "colliding and invalid entries are quarantined, not fatal" '("broken" "car")
+        (sort (map (lambda (e) (assoc-ref e "name"))
+                   (vector->list (assq-ref (remote-evaluate private "#t") 'quarantined)))
+              string<?))
+      (test-error "malformed recovery data is refused" #t
+        (remote-evaluate private "#t" #:recover "(not-a-pair)")))
+    (lambda ()
+      (for-each (lambda (pid) (kill pid SIGTERM) (waitpid pid)) pids)
+      (for-each (lambda (name) (let ((f (string-append real-directory "/" name))) (when (file-exists? f) (delete-file f))))
+                (or (scandir real-directory (lambda (n) (not (member n '("." ".."))))) '()))
+      (rmdir real-directory))))
 (test-end "daemon")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

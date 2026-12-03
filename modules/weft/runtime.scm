@@ -11,12 +11,13 @@
   #:use-module (weft stage)
   #:use-module (weft guide)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-13)
   #:use-module (ice-9 match)
-  #:export (make-workspace workspace-evaluate workspace-help workspace-state
+  #:export (make-workspace workspace-evaluate workspace-help workspace-state workspace-recover!
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -36,7 +37,257 @@
   (mirror workspace-mirror set-workspace-mirror!)
   ;; (fresh . VIEW) when the host mirrored it during this evaluation, (armed . VIEW) for the next one.
   (effect-view workspace-effect-view set-workspace-effect-view!)
-  (guide workspace-guide set-workspace-guide!))
+  (guide workspace-guide set-workspace-guide!)
+  (ns workspace-ns))
+
+;; Isolated workspaces split evaluation into a base module (Weft API and sandbox builtins),
+;; a legacy namespace (saved data and code) and one module per verified participant.
+(define-record-type <namespaces>
+  (%make-namespaces base legacy participants anonymous actor suspended registry directory published withdrawn quarantined scope dormant removed)
+  namespaces?
+  (base ns-base)
+  (legacy ns-legacy)
+  (participants ns-participants)
+  (anonymous ns-anonymous set-ns-anonymous!)
+  (actor ns-actor set-ns-actor!)
+  (suspended ns-suspended-fluid)
+  (registry ns-registry)
+  (directory ns-directory set-ns-directory!)
+  (published ns-published set-ns-published!)
+  (withdrawn ns-withdrawn set-ns-withdrawn!)
+  (quarantined ns-quarantined set-ns-quarantined!)
+  (scope ns-scope-fluid)
+  (dormant ns-dormant set-ns-dormant!)
+  (removed ns-advice-removed set-ns-advice-removed!))
+
+;; Scope and suspension are fluids bound with with-fluids, which swaps on every entry and exit, so a
+;; captured continuation re-entered at any depth restores exactly the values around that entry.
+(define (ns-suspended ns) (fluid-ref (ns-suspended-fluid ns)))
+(define (ns-scope ns) (fluid-ref (ns-scope-fluid ns)))
+(define (set-ns-suspended! ns value) (fluid-set! (ns-suspended-fluid ns) value))
+(define (set-ns-scope! ns value) (fluid-set! (ns-scope-fluid ns) value))
+
+(define participant-module-limit 128)
+(define shared-per-owner-limit 32)
+(define shared-total-limit 1024)
+(define shared-per-evaluation-limit 64)
+(define shared-doc-limit 2048)
+(define name-limit 128)
+
+;; The base is used last with an explicit silent last-wins handler, so a clash always resolves to the base.
+(define (scope-module base legacy)
+  (let ((module (make-module)))
+    (module-use! module legacy)
+    (module-use! module base)
+    (set-module-duplicates-handlers! module (lookup-duplicates-handlers '(last)))
+    module))
+
+(define (make-namespaces base)
+  (let ((legacy (make-module)))
+    (module-use! legacy base)
+    (%make-namespaces base legacy (make-hash-table) #f #f (make-fluid 0) (make-hash-table) (make-hash-table) '() '() '() (make-fluid #f) '() '())))
+
+(define (workspace-eval-module workspace)
+  (let ((ns (workspace-ns workspace)))
+    (cond ((not ns) (workspace-module workspace))
+          ((or (ns-scope ns) (ns-actor ns))
+           => (lambda (actor)
+                (or (hash-ref (ns-participants ns) actor)
+                    (begin
+                      (when (>= (hash-count (lambda (key value) #t) (ns-participants ns)) participant-module-limit)
+                        (error "Participant module limit reached"))
+                      (let ((module (scope-module (ns-base ns) (ns-legacy ns))))
+                        (hash-set! (ns-participants ns) actor module)
+                        module)))))
+          (else
+           (or (ns-anonymous ns)
+               (let ((module (scope-module (ns-base ns) (ns-legacy ns))))
+                 (set-ns-anonymous! ns module)
+                 module))))))
+
+(define (handler-module workspace)
+  (let ((ns (workspace-ns workspace)))
+    (if ns (ns-legacy ns) (workspace-module workspace))))
+
+(define (guard! workspace what)
+  (let ((ns (workspace-ns workspace)))
+    (when (and ns (> (ns-suspended ns) 0))
+      (error (string-append what " is unavailable inside shared-call; return data and let the caller act")))))
+
+(define (shared-key owner name) (string-append owner "/" name))
+
+(define (name-string x)
+  (cond ((symbol? x) (symbol->string x)) ((string? x) x) (else #f)))
+
+(define (trusted-ref trusted key)
+  (or (assq-ref trusted key) (assoc-ref trusted (symbol->string key))))
+
+(define (valid-name? text) (and (string? text) (<= 1 (string-length text) name-limit)))
+
+;; Dormant advice: stored host-side entries whose handler no longer resolves in the worker.
+(define (valid-dormant-record? record)
+  (and (list? record) (every pair? record)
+       (valid-name? (trusted-ref record 'name)) (valid-name? (trusted-ref record 'target))
+       (valid-name? (trusted-ref record 'command))
+       (member (trusted-ref record 'kind) '("before" "after" "around"))))
+
+(define (normalize-dormant record)
+  `((name . ,(string-copy (trusted-ref record 'name))) (target . ,(string-copy (trusted-ref record 'target)))
+    (kind . ,(string-copy (trusted-ref record 'kind))) (command . ,(string-copy (trusted-ref record 'command)))))
+
+(define (dormant-view ns)
+  (map (lambda (entry)
+         (append entry
+                 `((reason . ,(string-append "the handler no longer resolves; remove it with (advice-remove! '"
+                                             (assq-ref entry 'name) ")")))))
+       (filter (lambda (entry) (not (member (assq-ref entry 'name) (ns-advice-removed ns)))) (ns-dormant ns))))
+
+(define advice-removed-limit 128)
+
+(define (note-advice-removed! ns name)
+  (let ((text (name-string name)))
+    (when (and text (valid-name? text) (not (member text (ns-advice-removed ns))))
+      (when (>= (length (ns-advice-removed ns)) advice-removed-limit)
+        (error "advice-remove!: at most 128 removals per evaluation"))
+      (set-ns-advice-removed! ns (cons (string-copy text) (ns-advice-removed ns))))))
+
+;; Flat host record: ((owner . "o") (name . "n") (first_shared_at . SECONDS)); the old owner -> names grouping is refused.
+(define (valid-directory-record? record)
+  (and (list? record) (every pair? record)
+       (valid-name? (trusted-ref record 'owner))
+       (valid-name? (trusted-ref record 'name))
+       (let ((at (trusted-ref record 'first_shared_at))) (and (exact-integer? at) (>= at 0)))))
+
+;; Host-private replay of the durable saved blob into a fresh worker, never reachable from the sandbox: a failing
+;; or colliding entry is quarantined with its payload kept, so one bad entry never stops the worker from starting.
+(define (workspace-recover! workspace saved)
+  (unless (workspace-ns workspace) (error "workspace-recover! serves isolated workspaces only"))
+  (unless (and (list? saved) (<= (length saved) 128) (every (lambda (entry) (and (pair? entry) (symbol? (car entry)))) saved))
+    (error "Invalid recovery data"))
+  (set-workspace-saved! workspace (copy-data saved))
+  (let ((deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
+    (for-each (lambda (entry) (recover-saved! workspace entry #:deadline deadline)) (workspace-saved workspace))))
+
+;; The trusted context comes from the host's private request field; anything malformed refuses the evaluation.
+(define (apply-trusted! workspace trusted)
+  (let ((ns (workspace-ns workspace)))
+    (set-ns-published! ns '())
+    (set-ns-withdrawn! ns '())
+    (set-ns-suspended! ns 0)
+    (set-ns-scope! ns #f)
+    (set-ns-advice-removed! ns '())
+    (set-ns-dormant! ns '())
+    (set-ns-directory! ns (make-hash-table))
+    (cond
+      ((not trusted) (set-ns-actor! ns #f))
+      (else
+       (unless (list? trusted) (error "Invalid trusted context"))
+       (let* ((actor (trusted-ref trusted 'actor))
+              (retired (or (trusted-ref trusted 'retired) '()))
+              (directory (or (trusted-ref trusted 'directory) '()))
+              (dormant (or (trusted-ref trusted 'dormant-advice) '())))
+         (unless (and (or (not actor) (valid-name? actor))
+                      (list? retired) (<= (length retired) participant-module-limit) (every valid-name? retired)
+                      (list? dormant) (<= (length dormant) 128) (every valid-dormant-record? dormant)
+                      (list? directory) (<= (length directory) shared-total-limit)
+                      (every valid-directory-record? directory)
+                      (every (lambda (owner) (<= (count (lambda (r) (equal? owner (trusted-ref r 'owner))) directory)
+                                                 shared-per-owner-limit))
+                             (delete-duplicates (map (lambda (r) (trusted-ref r 'owner)) directory))))
+           (error "Invalid trusted context"))
+         (set-ns-dormant! ns (map normalize-dormant dormant))
+         (set-ns-actor! ns (and actor (not (member actor retired)) actor))
+         (for-each (lambda (id) (hash-remove! (ns-participants ns) id)) retired)
+         (for-each (lambda (record)
+                     (let ((owner (trusted-ref record 'owner)))
+                       (unless (member owner retired)
+                         (hash-set! (ns-directory ns) (shared-key owner (name-string (trusted-ref record 'name)))
+                                    (trusted-ref record 'first_shared_at)))))
+                   directory)
+         (for-each (lambda (key)
+                     (unless (hash-ref (ns-directory ns) key) (hash-remove! (ns-registry ns) key)))
+                   (hash-map->list (lambda (key value) key) (ns-registry ns))))))))
+
+(define (callable-shared ns)
+  "Registry entries the host allows this evaluation to call: (key procedure doc owner name first-shared-at)."
+  (filter-map (lambda (pair)
+                (and (hash-ref (ns-directory ns) (car pair)) (cons (car pair) (append (cdr pair) (list (hash-ref (ns-directory ns) (car pair)))))))
+              (hash-map->list cons (ns-registry ns))))
+
+(define (shared-count ns owner)
+  (length (filter (lambda (pair) (equal? owner (caddr (cdr pair)))) (hash-map->list cons (ns-registry ns)))))
+
+(define (withdraw-shared! ns text)
+  (let ((key (shared-key (ns-actor ns) text)))
+    (when (hash-ref (ns-registry ns) key)
+      (hash-remove! (ns-registry ns) key)
+      (hash-remove! (ns-directory ns) key)
+      (set-ns-published! ns (alist-delete text (ns-published ns)))
+      (set-ns-withdrawn! ns (cons text (delete text (ns-withdrawn ns)))))))
+
+(define (base-bound? ns name)
+  (let ((variable (module-variable (ns-base ns) name)))
+    (and variable (variable-bound? variable))))
+
+(define (quarantine! ns name reason)
+  (let ((text (let ((full (name-string name))) (if (> (string-length full) 128) (substring full 0 128) full)))
+        (reason (if (> (string-length reason) 240) (substring reason 0 240) reason)))
+    (set-ns-quarantined! ns
+      (append (filter (lambda (entry) (not (equal? text (assq-ref entry 'name)))) (ns-quarantined ns))
+              (list `((name . ,text) (reason . ,reason)))))))
+
+(define (unquarantine! ns name)
+  (set-ns-quarantined! ns
+    (filter (lambda (entry) (not (equal? (name-string name) (assq-ref entry 'name)))) (ns-quarantined ns))))
+
+(define (eval-saved legacy expression)
+  "Evaluate EXPRESSION in a lexical body so any define inside it stays local, requiring exactly one value."
+  (call-with-values (lambda () (eval (list 'let '() expression) legacy))
+    (lambda results
+      (unless (= 1 (length results)) (error "A saved expression must yield exactly one value"))
+      (car results))))
+
+(define recovery-entry-seconds 2)
+(define recovery-total-seconds 20)
+(define recovery-allocation-limit 67108864)
+
+;; Each saved expression runs under the evaluation limits with its output discarded, and the whole replay
+;; shares one deadline, so a looping or allocating entry is quarantined instead of wedging worker startup.
+(define* (recover-saved! workspace entry #:key (deadline #f))
+  (let ((ns (workspace-ns workspace)) (name (car entry)))
+    (cond
+      ((not (symbol? name)) (quarantine! ns (format #f "~a" name) "not a symbol"))
+      ((base-bound? ns name)
+       (quarantine! ns name "the name is now part of the Weft API or Scheme built-ins"))
+      ((and deadline (>= (get-internal-real-time) deadline))
+       (quarantine! ns name "the recovery time budget was exhausted before this entry ran"))
+      (else
+       (catch #t
+         (lambda ()
+           (let ((value (call-with-time-and-allocation-limits
+                          recovery-entry-seconds recovery-allocation-limit
+                          (lambda ()
+                            (with-fluids (((ns-suspended-fluid ns) 1))
+                              (parameterize ((current-output-port (%make-void-port "w"))
+                                             (current-error-port (%make-void-port "w"))
+                                             (current-warning-port (%make-void-port "w")))
+                                (eval-saved (ns-legacy ns) (cdr entry))))))))
+             (module-define! (ns-legacy ns) name value)))
+         (lambda (key . args)
+           (quarantine! ns name (string-append "recovery failed: " (bounded-diagnostic key args)))))))))
+
+;; The exception is printed into a capped port under its own limits, so a hostile irritant cannot make the
+;; diagnostic itself expensive.
+(define (bounded-diagnostic key args)
+  (let-values (((port text truncated?) (bounded-output 240)))
+    (catch #t
+      (lambda ()
+        (call-with-time-and-allocation-limits 1 8388608
+          (lambda () (print-exception port #f key args))))
+      (lambda _ #f))
+    (force-output port)
+    (let ((printed (text)))
+      (if (string-null? printed) "the exception could not be printed within its limits" printed))))
 
 (define (checkpoint! workspace)
   (when (workspace-path workspace)
@@ -70,18 +321,23 @@
     (persistence . ,(if (or (workspace-path workspace) (workspace-external-persistence? workspace))
                        'snapshot 'process))
     (authority . ,(if (workspace-isolated? workspace) 'isolated 'local-user))
-    (sandbox . ,(workspace-isolated? workspace))))
+    (sandbox . ,(workspace-isolated? workspace))
+    ,@(if (workspace-ns workspace)
+          `((quarantined . ,(copy-data (ns-quarantined (workspace-ns workspace))))
+            (dormant-advice . ,(copy-data (dormant-view (workspace-ns workspace)))))
+          '())))
 
 (define (workspace-help workspace)
   "Describe this workspace's available operations and authority."
   (append
     '((discovery . "Find functions by evaluating code. (workspace-functions #:prefix \"stage-\" #:limit 32) returns total, returned, remaining, next, truncated and entries of (name origin kind summary), sorted by name, never values; when remaining is positive pass next as #:after for the next page. (workspace-describe 'stage-emit!) returns origin, kind, signature, arity and documentation. Origin weft is a Weft function, user-defined is a workspace-defined binding, redefined replaced a built-in or Weft name, built-in is ordinary Scheme; origin describes the binding now and says nothing about who defined it. (procedure-documentation f) reads a docstring, and a docstring in a saved definition survives restart. workspace-help lists topics; workspace-functions lists bindings.")
+      (namespaces . "In the isolated workspace each verified participant has its own namespace: a define lands there, so two participants can use the same name without collision. Anonymous sessions share one namespace with no authority. Saved definitions and data (saved-define!, saved-set!) live in one explicitly shared, last-write-wins legacy namespace that every participant can read by bare name; saved names cannot reuse a Weft API or built-in name. A saved expression runs as (let () EXPRESSION) and must yield exactly one value; it may use only the API, built-ins and other saved names, so a participant-private helper fails at its first call: bundle helpers inside the expression. On restart an entry that no longer evaluates, or whose name is now an API name, is quarantined with its payload kept (workspace-state shows quarantined). (forget! 'name) unbinds a name in your namespace for new lookups only; a function that already resolved it keeps working, and a later local define does not rebind code that already ran through an import. (share! 'name) publishes your documented procedure as OWNER/name (32 per participant); (shared-call 'OWNER/name arg ...) copies plain-data arguments in and the single plain-data result out and drops effect authority by blocking Weft write APIs for effects, stage, saved values, zones, messages and advice. This does not make Scheme execution pure: closures and mutable legacy values can still change in memory. Bare-binding mutations are ephemeral; saved expressions restore on restart. (unshare! 'name) withdraws one. If the evaluation that shares or re-shares a name fails, the name ends unshared and the previous closure is not restored; share again after fixing it. Advice handlers must be saved definitions; command-invoke resolves your namespace, then the saved one, then the API.")
       (stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit source PNG bytes; the owner's viewer fetches them by hash. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Changing a table's rows or columns clears its index selection and the derived row output, and clears are absence, never null. A graph takes {nodes: [{id, label?}], edges: [{from, to, label?}]} with at most 64 nodes and 128 edges; the viewer chooses layout. For example (stage-publish! 'deps 'graph '((nodes ((id . \"app\")) ((id . \"db\"))) (edges ((from . \"app\") (to . \"db\"))))). Emit a current node id string on selection; graph.node carries {id, label, in_degree, out_degree} to an inspector or compatible form. Content changes clear graph selection and its delivered node record; identical content preserves them. Stage input, answers and render reports are owner-channel only.")
       (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change.")
       (saved . "(saved-set! 'name value) persists data; (saved-ref 'name) reads it, returning #f when absent or an optional fallback argument. (saved-cas! 'name expected replacement) atomically updates an existing saved value only if equal? to expected, returning #t or #f on conflict; re-read on conflict. saved-define! takes a name and quoted expression; saved-list inspects definitions; saved-remove! stops restoring one. Recovery evaluates saved expressions: keep them free of external effects. %weft-messages is reserved for the shared inbox.")
       (zones . "(zone-set! 'name TYPE DATA) publishes a zone. Examples: (zone-set! 'status 'text \"Ready\"), (zone-set! 'passed 'metric 5), (zone-set! 'checks 'table '((case result) (one pass))), (zone-set! 'flow 'wiring '((build test))). Metric accepts one number or string, not an alist; use a table for multiple counts. (zone-ref 'name) reads data, returning #f when absent or an optional fallback. zone-list lists zones; zone-remove! removes one.")
       (collaboration . "Use the same endpoint: weft-workspace and trusted weft have separate state. (message-post! 'alice 'bob \"review ready\") adds a peer message without starting a turn or requiring approval. (message-inbox 'bob 0) returns (id sender text) entries after cursor 0. Evaluation is serialized: read once and return; wait OUTSIDE evaluate so peers can write. Never sleep or poll in a Scheme loop. Retains the latest 128 messages across recipients, 4096 characters each. Sender names are cooperative labels, not authenticated identities. Messages do not wake an idle agent; to be woken, run `weft wait --workspace NAME CURSOR` as a background shell command. To learn when a peer finishes a turn, use watch! on the trusted endpoint (workspace-help 'watch); Claude Code sessions may instead message each other natively. Use saved-set!/saved-ref for shared structured data and zone-set!/zone-ref for visible results.")
-      (advice . "advice-add! takes a name, target, before/after/around kind, and procedure symbol. Targets include workspace-evaluate, workspace-tick and command-invoke targets. Around advice receives a zero-argument next procedure followed by the arguments. Use advice-list and advice-remove! to inspect or remove it.")
+      (advice . "advice-add! takes a name, target, before/after/around kind, and procedure symbol. Targets include workspace-evaluate, workspace-tick and command-invoke targets. Around advice receives a zero-argument next procedure followed by the arguments. Use advice-list and advice-remove! to inspect or remove it. In the isolated workspace, advice whose handler no longer resolves after a restart is dormant: (advice-dormant) and workspace-state list it with a reason, and (advice-remove! 'name) deletes it.")
       (limits . "Results are bounded. Evaluation accepts a deadline up to 50 seconds. Retain large values and retrieve summaries."))
     (if (workspace-isolated? workspace)
         '((authority . "Restricted Scheme in a Bubblewrap worker: no home directory or host network. The trusted maintenance endpoint is separate and has local-user authority.")
@@ -101,29 +357,42 @@
           (recovery . "WEFT_STATE_FILE selects a private embedded Turso database. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed. Queued wake-ups survive restart; interrupted sends are reported as uncertain.")))))
 
 (define (install-bindings! workspace)
-  (let ((module (workspace-module workspace))
-        (manager (workspace-jobs workspace)))
+  (let* ((module (workspace-module workspace))
+         (manager (workspace-jobs workspace))
+         (ns (workspace-ns workspace))
+         (saved-module (if ns (ns-legacy ns) module)))
     (define (bind name procedure)
       (module-define! module name procedure))
-    (bind 'workspace-state (lambda () (workspace-state workspace)))
+    (bind 'workspace-state (lambda () (copy-data (workspace-state workspace))))
     (bind 'workspace-help
       (lambda* (#:optional topic)
         (let ((help (workspace-help workspace)))
-          (if topic (or (assq-ref help topic)
-                        (error "Unknown help topic; choose one of" (map car help))) help))))
-    (install-advice-bindings! (workspace-advice workspace) module)
+          (if topic (string-copy (or (assq-ref help topic)
+                                     (error "Unknown help topic; choose one of" (map car help))))
+              (map (lambda (entry) (cons (car entry) (string-copy (cdr entry)))) help)))))
+    (install-advice-bindings! (workspace-advice workspace) module
+      #:handlers (and (workspace-ns workspace) (ns-legacy (workspace-ns workspace)))
+      #:guard (lambda (what) (guard! workspace what))
+      #:removed (and (workspace-ns workspace) (lambda (name) (note-advice-removed! (workspace-ns workspace) name))))
+    (when (workspace-ns workspace)
+      (bind 'advice-dormant (lambda () (copy-data (dormant-view (workspace-ns workspace))))))
     (bind 'command-invoke
       (lambda (name . arguments)
-        (advice-call (workspace-advice workspace) module name (module-ref module name) arguments)))
+        (advice-call (workspace-advice workspace) (handler-module workspace) name
+                     (module-ref (workspace-eval-module workspace) name) arguments)))
     (bind 'saved-define!
       (lambda (name expression)
+        (guard! workspace "saved-define!")
         (unless (and (symbol? name) (data? expression))
           (error "Expected a symbol and readable definition expression"))
         (when (and (not (assq name (workspace-saved workspace)))
                    (>= (length (workspace-saved workspace)) 128))
           (error "Saved definition limit reached"))
-        (let ((value (eval expression module)))
-          (module-define! module name value)
+        (when (and ns (base-bound? ns name))
+          (error "Saved names cannot reuse a Weft API or built-in name:" name))
+        (let ((value (if ns (eval-saved saved-module expression) (eval expression module))))
+          (module-define! saved-module name value)
+          (when ns (unquarantine! ns name))
           (set-workspace-saved! workspace
             (let ((entry (cons name (copy-data expression)))
                   (saved (workspace-saved workspace)))
@@ -138,21 +407,26 @@
     (bind 'saved-list (lambda () (copy-data (workspace-saved workspace))))
     (bind 'saved-ref
       (lambda* (name #:optional (fallback #f))
-        (if (assq name (workspace-saved workspace))
-            (copy-data (module-ref module name)) fallback)))
+        (if (and (assq name (workspace-saved workspace))
+                 (not (and ns (member (name-string name) (map (lambda (q) (assq-ref q 'name)) (ns-quarantined ns))))))
+            (copy-data (module-ref saved-module name)) fallback)))
     (bind 'saved-cas!
       (lambda (name expected replacement)
+        (guard! workspace "saved-cas!")
         (unless (and (symbol? name) (assq name (workspace-saved workspace))
                      (data? expected) (data? replacement))
           (error "Expected an existing saved name and readable comparison/replacement values"))
-        (and (equal? (module-ref module name) expected)
+        (and (equal? (module-ref saved-module name) expected)
              (begin ((module-ref module 'saved-set!) name replacement) #t))))
     (bind 'saved-remove!
       (lambda (name)
+        (guard! workspace "saved-remove!")
         (set-workspace-saved! workspace (alist-delete name (workspace-saved workspace)))
+        (when ns (unquarantine! ns name))
         (checkpoint! workspace) #t))
     (bind 'zone-set!
       (lambda (name type value)
+        (guard! workspace "zone-set!")
         (unless (and (symbol? name) (memq type '(text table metric wiring))
                      (case type
                        ((text) (string? value))
@@ -181,6 +455,7 @@
                  args))
         (lambda _ #f)))
     (define (stage-call op . args)
+      (guard! workspace "stage writes")
       (let ((actor (agent-actor (or (workspace-actor workspace) "agent:local"))))
         (if (workspace-isolated? workspace)
             (begin
@@ -199,6 +474,7 @@
           (stage-store-snapshot (workspace-stage workspace))))
     (bind '%stage-mirror!
       (lambda (snapshot)
+        (guard! workspace "%stage-mirror!")
         (unless (and (data? snapshot) (workspace-isolated? workspace)) (error "Invalid stage mirror"))
         (set-workspace-mirror! workspace (copy-data snapshot)) #t))
     (bind 'stage-kinds stage-kinds)
@@ -235,15 +511,96 @@
           (if zone (copy-data (cadr zone)) fallback))))
     (bind 'zone-remove!
       (lambda (name)
+        (guard! workspace "zone-remove!")
         (set-workspace-zones! workspace (alist-delete name (workspace-zones workspace)))
         (checkpoint! workspace)
         (when (symbol? name) (mirror-stage! 'remove (symbol->string name)))
         #t))
+    (when ns
+      (bind 'forget!
+        (lambda (name)
+          (guard! workspace "forget!")
+          (let ((own (workspace-eval-module workspace)))
+            (unless (and (symbol? name) (module-local-variable own name))
+              (error "forget!: no definition of this name in your namespace:" name))
+            (module-remove! own name)
+            (when (ns-actor ns) (withdraw-shared! ns (name-string name)))
+            #t)))
+      (bind 'share!
+        (lambda (name)
+          (guard! workspace "share!")
+          (let* ((actor (or (ns-actor ns) (error "share! needs a verified participant; anonymous sessions cannot share")))
+                 (own (workspace-eval-module workspace))
+                 (variable (and (symbol? name) (module-local-variable own name)))
+                 (procedure (and variable (variable-bound? variable) (variable-ref variable)))
+                 (doc (and (procedure? procedure) (procedure-documentation procedure)))
+                 (text (name-string name))
+                 (key (and text (shared-key actor text))))
+            (unless (and (procedure? procedure) (valid-name? text))
+              (error "share! expects the name of a procedure defined in your namespace:" name))
+            (unless (and (string? doc) (> (string-length (string-trim-both doc)) 0))
+              (error "share! requires a docstring on the procedure:" name))
+            (unless (<= (string-length doc) shared-doc-limit)
+              (error "share!: the docstring is longer than 2048 characters"))
+            (unless (hash-ref (ns-registry ns) key)
+              (when (>= (shared-count ns actor) shared-per-owner-limit)
+                (error "share!: per-participant limit of 32 shared functions reached"))
+              (when (>= (hash-count (lambda (k v) #t) (ns-registry ns)) shared-total-limit)
+                (error "share!: workspace limit of 1024 shared functions reached")))
+            (unless (or (assoc-ref (ns-published ns) text) (< (length (ns-published ns)) shared-per-evaluation-limit))
+              (error "share!: at most 64 shares per evaluation"))
+            (hash-set! (ns-registry ns) key (list procedure doc actor text))
+            (unless (hash-ref (ns-directory ns) key) (hash-set! (ns-directory ns) key 'pending))
+            (set-ns-published! ns (acons text doc (alist-delete text (ns-published ns))))
+            (set-ns-withdrawn! ns (delete text (ns-withdrawn ns)))
+            (string->symbol key))))
+      (bind 'unshare!
+        (lambda (name)
+          (guard! workspace "unshare!")
+          (let ((actor (or (ns-actor ns) (error "unshare! needs a verified participant"))))
+            (unless (name-string name) (error "unshare! expects a name"))
+            (withdraw-shared! ns (name-string name))
+            #t)))
+      (let ((abort-to-prompt (@ (guile) abort-to-prompt))
+            (abort-to-prompt* (@ (guile) abort-to-prompt*)))
+        (define (copied what payload)
+          (unless (data? payload)
+            (error (string-append what " inside shared-call may carry plain data only")))
+          (copy-data payload))
+        (bind 'abort-to-prompt
+          (lambda (tag . payload)
+            (apply abort-to-prompt tag (if (> (ns-suspended ns) 0) (copied "abort-to-prompt" payload) payload))))
+        (bind 'abort-to-prompt*
+          (lambda (tag payload)
+            (abort-to-prompt* tag (if (> (ns-suspended ns) 0) (copied "abort-to-prompt*" payload) payload)))))
+      (bind 'shared-call
+        (lambda (target . arguments)
+          (let* ((key (name-string target))
+                 (entry (and key (hash-ref (ns-registry ns) key))))
+            (unless (and entry (hash-ref (ns-directory ns) key))
+              (error "shared-call: no such shared function; see (workspace-functions):" target))
+            (unless (data? arguments) (error "shared-call arguments must be plain data"))
+            (let ((arguments (copy-data arguments)))
+              (with-fluids (((ns-suspended-fluid ns) (+ 1 (ns-suspended ns)))
+                            ((ns-scope-fluid ns) (caddr entry)))
+                (call-with-values
+                    (lambda ()
+                      (catch #t
+                        (lambda () (apply (car entry) arguments))
+                        (lambda (key . payload)
+                          (if (and (symbol? key) (data? payload))
+                              (apply throw key (copy-data payload))
+                              (error "shared-call: the function raised a value that is not plain data")))))
+                  (lambda results
+                    (unless (and (= 1 (length results)) (data? (car results)))
+                      (error "shared-call: the function must return exactly one plain data value"))
+                    (copy-data (car results))))))))))
     (define (messages)
       (if (assq '%weft-messages (workspace-saved workspace))
           ((module-ref module 'saved-ref) '%weft-messages) '()))
     (bind 'message-post!
       (lambda (from to text)
+        (guard! workspace "message-post!")
         (unless (and (symbol? from) (symbol? to) (string? text)
                      (<= 1 (string-length text) 4096))
           (error "Expected sender, recipient symbols and 1..4096 characters"))
@@ -340,6 +697,7 @@
     (define (own) (append (queued) (assq-ref (view) 'proposals)))
     (module-define! module '%effects-mirror!
       (lambda (data)
+        (guard! workspace "%effects-mirror!")
         (unless (and (data? data) (list? data)
                      (exact-integer? (assq-ref data 'next))
                      (list? (assq-ref data 'proposals)))
@@ -348,6 +706,7 @@
         #t))
     (module-define! module 'effect-propose!
       (lambda (type payload)
+        (guard! workspace "effect-propose!")
         (unless (assq-ref (view) 'participant)
           (error "effect-propose! refused: this session has no verified participant credential, so the proposal could not be attributed. Anonymous sessions may read but not propose; reconnect through the Weft broker."))
         (unless (and (memq type '(notify write-file run session-send))
@@ -378,9 +737,10 @@
          (stage (begin
                   (when (and state-file (not isolated?)) (read-state state-file))
                   (and (not isolated?) (make-stage-store state-file))))
+         (ns (and isolated? (make-namespaces module)))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f #f #f)))
+                                     external-persistence? stage #f '() #f #f #f ns)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -404,9 +764,14 @@
           (install-orchestration-bindings! orchestration)))
     (let ((guide (make-guide module)))
       (module-define! module 'workspace-functions
-        (lambda* (#:key prefix after limit) (guide-functions guide #:prefix prefix #:after after #:limit limit)))
-      (module-define! module 'workspace-describe (lambda (name) (guide-describe guide name)))
+        (lambda* (#:key prefix after limit) (copy-data (guide-functions guide #:prefix prefix #:after after #:limit limit))))
+      (module-define! module 'workspace-describe (lambda (name) (copy-data (guide-describe guide name))))
       (guide-seal! guide)
+      (when ns
+        (guide-scope! guide
+          (lambda () (list (workspace-eval-module workspace) (ns-legacy ns)))
+          (lambda () (map (lambda (pair) (cons (string->symbol (car pair)) (cdr pair))) (callable-shared ns)))
+          (lambda () (ns-quarantined ns))))
       (set-workspace-guide! workspace guide))
     (set-module-public-interface! module module)
     (catch #t
@@ -419,8 +784,11 @@
             (set-workspace-saved! workspace (assq-ref snapshot 'saved))
             (set-workspace-zones! workspace (assq-ref snapshot 'zones))
             (vector-set! (workspace-advice workspace) 0 (or (assq-ref snapshot 'advice) '()))
-            (for-each (lambda (entry) (module-define! module (car entry) (eval (cdr entry) module)))
-                      (workspace-saved workspace))
+            (if ns
+                (let ((deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
+                  (for-each (lambda (entry) (recover-saved! workspace entry #:deadline deadline)) (workspace-saved workspace)))
+                (for-each (lambda (entry) (module-define! module (car entry) (eval (cdr entry) module)))
+                          (workspace-saved workspace)))
             (orchestration-restore! orchestration (assq-ref snapshot 'orchestration)))))
       (lambda (key . args)
         (orchestration-close! orchestration)
@@ -443,7 +811,7 @@
     (lambda ()
       (call-with-time-and-allocation-limits 2 67108864
         (lambda ()
-          (advice-call (workspace-advice workspace) (workspace-module workspace) 'workspace-tick
+          (advice-call (workspace-advice workspace) (handler-module workspace) 'workspace-tick
                        (lambda () (orchestration-tick! (workspace-orchestration workspace))) '()))))
     (lambda args
       (vector-set! (workspace-advice workspace) 0
@@ -456,7 +824,7 @@
 (define (evaluate-source workspace code result-port)
   ;; Interpret rather than compile: each Guile compile registers a GC root set
   ;; that is never freed, and libgc aborts the daemon after about 1750 of them.
-  (let ((module (workspace-module workspace)))
+  (let ((module (workspace-eval-module workspace)))
     (with-exception-handler
       (lambda (exception)
         (write exception result-port)
@@ -489,13 +857,13 @@
        (call-with-allocation-limit
          (if (workspace-isolated? workspace) 67108864 1073741824)
          (lambda ()
-           (advice-call (workspace-advice workspace) (workspace-module workspace)
+           (advice-call (workspace-advice workspace) (handler-module workspace)
                         'workspace-evaluate
                         (lambda (code) (evaluate-source workspace code result-port)) (list code)))
          (lambda () 'allocation-limit))))
    (lambda () 'timeout)))
 
-(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) (source-limit 131072) actor)
+(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) (source-limit 131072) actor trusted)
   "Evaluate CODE and return bounded Scheme result and output fields."
   (unless (and (string? code)
                (<= (string-length code) source-limit)
@@ -508,15 +876,18 @@
     (set-workspace-effects! workspace '())
     (set-workspace-stage-ops! workspace '())
     (set-workspace-actor! workspace actor)
+    (when (workspace-ns workspace) (apply-trusted! workspace trusted))
     (when (workspace-isolated? workspace)
       (install-effect-bindings! workspace)
       (when (workspace-guide workspace)
         (guide-rebound! (workspace-guide workspace) '(effect-propose! effect-list effect-status))))
-    (let ((status (dynamic-wind
+    (let* ((participant (and (workspace-ns workspace) (ns-actor (workspace-ns workspace))))
+           (status (dynamic-wind
                     (lambda () #t)
                     (lambda () (evaluate-with-ports workspace code seconds output result-port))
                     (lambda ()
                       (set-workspace-actor! workspace #f)
+                      (when (workspace-ns workspace) (set-ns-actor! (workspace-ns workspace) #f))
                       ;; A mirror serves exactly the evaluation after it, never a later caller.
                       (set-workspace-effect-view! workspace
                         (match (workspace-effect-view workspace)
@@ -524,6 +895,15 @@
                           (_ #f)))))))
       (force-output output)
       (force-output result-port)
+      (when (and participant (not (eq? status 'ok)))
+        (let ((ns (workspace-ns workspace)))
+          (for-each (lambda (entry)
+                      (let ((name (car entry)))
+                        (hash-remove! (ns-registry ns) (shared-key participant name))
+                        (hash-remove! (ns-directory ns) (shared-key participant name))
+                        (set-ns-withdrawn! ns (cons name (delete name (ns-withdrawn ns))))))
+                    (ns-published ns))
+          (set-ns-published! ns '())))
       (checkpoint! workspace)
       `((generation . ,(workspace-generation workspace))
         (status . ,status)
@@ -535,4 +915,10 @@
                 (zones . ,(encode-data (workspace-zones workspace)))
                 (advice . ,(encode-data (vector-ref (workspace-advice workspace) 0)))
                 (effects . ,(encode-data (workspace-effects workspace)))
-                (stage-ops . ,(encode-data (workspace-stage-ops workspace)))) '())))))
+                (stage-ops . ,(encode-data (workspace-stage-ops workspace)))
+                (definitions . ,(map (lambda (pair) `(("name" . ,(car pair)) ("doc" . ,(cdr pair))))
+                                     (reverse (ns-published (workspace-ns workspace)))))
+                (withdrawn . ,(reverse (ns-withdrawn (workspace-ns workspace))))
+                (advice-removed . ,(reverse (ns-advice-removed (workspace-ns workspace))))
+                (quarantined . ,(map (lambda (entry) `(("name" . ,(assq-ref entry 'name)) ("reason" . ,(assq-ref entry 'reason))))
+                                     (ns-quarantined (workspace-ns workspace))))) '())))))

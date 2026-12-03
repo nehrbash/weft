@@ -3,7 +3,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 match)
-  #:export (make-guide guide-seal! guide-rebound! guide-functions guide-describe))
+  #:export (make-guide guide-seal! guide-rebound! guide-scope! guide-functions guide-describe))
 
 ;; (NAME SIGNATURE DOCUMENTATION) per public binding; listing is filtered by what is
 ;; actually bound. tests/guide.scm fails when a bound public name has no row.
@@ -26,6 +26,12 @@
     (command-list "(command-list)" "List registered commands.")
     (command-register! "(command-register! NAME PROCEDURE)"
      "Register PROCEDURE as command NAME. Save its definition explicitly for restart recovery.")
+    (advice-dormant "(advice-dormant)"
+     "List stored advice whose handler no longer resolves, each with the reason; remove one with advice-remove!.")
+    (abort-to-prompt "(abort-to-prompt TAG . VALUES)"
+     "Abort to the prompt TAG. Inside shared-call the values are copied and must be plain data.")
+    (abort-to-prompt* "(abort-to-prompt* TAG VALUES)"
+     "Abort to the prompt TAG with the list VALUES. Inside shared-call the values are copied and must be plain data.")
     (command-remove! "(command-remove! NAME)" "Remove command NAME.")
     (delivery-list "(delivery-list)" "List queued watch deliveries.")
     (effect-list "(effect-list #:key before)"
@@ -38,6 +44,8 @@
     (event-hooks "(event-hooks)" "List event hooks.")
     (event-off! "(event-off! NAME)" "Remove event hook NAME.")
     (event-on! "(event-on! NAME TOPIC COMMAND)" "Register hook NAME that invokes command symbol COMMAND for TOPIC.")
+    (forget! "(forget! NAME)"
+     "Unbind NAME in your own namespace for new lookups only; code that already resolved it keeps working. Withdraws NAME if you shared it.")
     (job-cancel "(job-cancel ID)" "Stop job ID.")
     (job-forget "(job-forget ID)" "Remove a completed job.")
     (job-list "(job-list)" "List jobs.")
@@ -65,6 +73,10 @@
      "Return changed, removed, cursor and warnings since CURSOR; omit an expired cursor for a fresh baseline.")
     (session-list "(session-list #:key provider status fields)" "List native Claude and Codex sessions and warnings.")
     (session-ref "(session-ref ID #:key fields)" "Read one session with bounded excerpts.")
+    (share! "(share! NAME)"
+     "Publish your procedure NAME, which needs a docstring, for other participants as OWNER/NAME. At most 32 per participant. Others call it with shared-call; it cannot call Weft write APIs and returns plain data. Mutable Scheme state is not isolated.")
+    (shared-call "(shared-call OWNER/NAME . ARGUMENTS)"
+     "Call a shared function with copied plain-data arguments. Weft write APIs for effects, stage, saved values, zones, messages and advice refuse during the call; the result must be one plain data value. Closures and mutable legacy values may still change in memory. Bare-binding mutations are ephemeral; saved expressions restore on restart.")
     (sleep "(sleep SECONDS)" "Refused: the shared evaluator is serialized. Wait outside evaluate so peers can write.")
     (stage-acquire! "(stage-acquire!)" "Request the driving lease when the stage is unlocked; read the epoch from (stage-control) next call.")
     (stage-ask! "(stage-ask! ID QUESTION [OPTIONS])" "Open an owner decision; read it with (stage-decision ID).")
@@ -93,6 +105,7 @@
     (turn-finished! "(turn-finished! PROVIDER SESSION TEXT)" "Record that a provider session finished a turn.")
     (turn-list "(turn-list)" "List turns with their status.")
     (turn-status "(turn-status ID)" "Inspect turn ID.")
+    (unshare! "(unshare! NAME)" "Withdraw your shared function NAME.")
     (unwatch! "(unwatch! SUBSCRIBER [TARGET])" "Stop SUBSCRIBER's watch on TARGET, or all of its watches.")
     (usleep "(usleep MICROSECONDS)" "Refused: the shared evaluator is serialized. Wait outside evaluate so peers can write.")
     (watch! "(watch! SUBSCRIBER TARGET #:key deliver)"
@@ -111,10 +124,13 @@
      "Publish a legacy zone of TYPE text, table, metric or wiring. Text, table and metric also appear on the stage; wiring stays legacy-only.")))
 
 (define-record-type <guide>
-  (%make-guide module baseline)
+  (%make-guide module baseline scope shared quarantined)
   guide?
   (module guide-module)
-  (baseline guide-baseline set-guide-baseline!))
+  (baseline guide-baseline set-guide-baseline!)
+  (scope guide-scope-thunk set-guide-scope-thunk!)
+  (shared guide-shared-thunk set-guide-shared-thunk!)
+  (quarantined guide-quarantined-thunk set-guide-quarantined-thunk!))
 
 (define max-name 128)
 (define max-prefix 64)
@@ -125,7 +141,17 @@
 ;; Below the evaluator's 16000-character result cap, leaving room for the page header.
 (define page-budget 12000)
 
-(define (make-guide module) (%make-guide module #f))
+(define (make-guide module) (%make-guide module #f #f #f #f))
+
+;; SCOPE returns (caller-module legacy-module); SHARED returns (symbol procedure doc owner name first-shared-at) entries.
+(define (guide-scope! guide scope shared quarantined)
+  (set-guide-scope-thunk! guide scope)
+  (set-guide-shared-thunk! guide shared)
+  (set-guide-quarantined-thunk! guide quarantined))
+
+(define (scopes guide) (if (guide-scope-thunk guide) ((guide-scope-thunk guide)) '()))
+(define (shared-entries guide) (if (guide-shared-thunk guide) ((guide-shared-thunk guide)) '()))
+(define (quarantined-entries guide) (if (guide-quarantined-thunk guide) ((guide-quarantined-thunk guide)) '()))
 
 (define (own-variables module)
   (hash-fold (lambda (name variable result) (acons name variable result)) '() (module-obarray module)))
@@ -215,7 +241,7 @@
           ((documentation-of value) => first-line)
           (else #f))))
 
-(define (listed-names guide)
+(define (base-listed-names guide)
   (let ((module (guide-module guide)))
     (filter-map
       (lambda (entry)
@@ -224,6 +250,52 @@
                (let ((kind (origin guide name #t)))
                  (and (not (eq? kind 'built-in)) (cons name kind))))))
       (own-variables module))))
+
+(define (local-bound module name)
+  (let ((variable (module-local-variable module name)))
+    (and (bound? variable) variable)))
+
+;; Resolution order is the caller's module, then the legacy namespace, then shared functions, then the base.
+(define (resolve guide name)
+  (let ((scope (scopes guide)))
+    (cond ((and (pair? scope) (local-bound (car scope) name))
+           => (lambda (variable) (values variable 'caller)))
+          ((and (pair? scope) (local-bound (cadr scope) name))
+           => (lambda (variable) (values variable 'legacy)))
+          ((assq name (shared-entries guide))
+           => (lambda (entry) (values (make-variable (cadr entry)) 'shared)))
+          (else (call-with-values (lambda () (lookup (guide-module guide) name))
+                  (lambda (variable own?) (values variable (if own? 'base 'inherited))))))))
+
+(define (origin* guide name level)
+  (let ((scope (scopes guide)))
+    (case level
+      ((caller) (if (or (local-bound (cadr scope) name)
+                                    (let ((variable (module-variable (guide-module guide) name))) (bound? variable)))
+                                'redefined 'user-defined))
+      ((legacy) 'saved)
+      ((shared) 'shared)
+      ((base) (origin guide name #t))
+      (else 'built-in))))
+
+(define (variable-of guide name)
+  (call-with-values (lambda () (resolve guide name)) (lambda (variable level) variable)))
+
+(define (listed-names guide)
+  (let ((table (make-hash-table)) (scope (scopes guide)))
+    (for-each (lambda (pair) (hashq-set! table (car pair) (cdr pair))) (base-listed-names guide))
+    (when (pair? scope)
+      (for-each (lambda (entry)
+                  (when (and (public-name? (car entry)) (bound? (cdr entry)))
+                    (hashq-set! table (car entry) 'saved)))
+                (own-variables (cadr scope)))
+      (unless (eq? (car scope) (guide-module guide))
+        (for-each (lambda (entry)
+                    (when (and (public-name? (car entry)) (bound? (cdr entry)))
+                      (hashq-set! table (car entry) (origin* guide (car entry) 'caller))))
+                  (own-variables (car scope)))))
+    (for-each (lambda (entry) (hashq-set! table (car entry) 'shared)) (shared-entries guide))
+    (hash-map->list cons table)))
 
 (define (as-name x who)
   (let ((text (cond ((symbol? x) (symbol->string x)) ((string? x) x) (else #f))))
@@ -255,7 +327,7 @@
                      matching))
            (describe-entry
              (lambda (pair)
-               (let* ((name (car pair)) (value (value-of (module-local-variable module name))))
+               (let* ((name (car pair)) (value (value-of (variable-of guide name))))
                  `((name . ,name) (origin . ,(cdr pair)) (kind . ,(kind-of value))
                    (summary . ,(summary-of name (cdr pair) value))))))
            (page (let loop ((pending rest) (taken '()) (size 0))
@@ -274,6 +346,7 @@
         (truncated . ,(> remaining 0))
         (omitted . ,(length oversized))
         (omitted-reason . ,(and (pair? oversized) "names longer than 128 characters are neither listed nor describable"))
+        (quarantined . ,(quarantined-entries guide))
         (entries . ,page)))))
 
 (define (arity-of value)
@@ -286,18 +359,23 @@
   (let ((name (as-name requested "workspace-describe")))
     (when (string-prefix? "%" (symbol->string name))
       (error "workspace-describe: no function or variable named" name))
-    (call-with-values (lambda () (lookup (guide-module guide) name))
-      (lambda (variable own?)
+    (call-with-values (lambda () (resolve guide name))
+      (lambda (variable level)
         (unless (bound? variable)
           (error "workspace-describe: no function or variable named; see (workspace-functions)" name))
         (let* ((value (variable-ref variable))
-               (kind (origin guide name own?))
+               (kind (origin* guide name level))
                (row (documented-row name))
                (weft? (and row (eq? kind 'weft)))
                (text (if weft? (caddr row) (documentation-of value)))
-               (cut? (and text (> (string-length text) max-documentation))))
+               (cut? (and text (> (string-length text) max-documentation)))
+               (shared (and (eq? level 'shared) (assq name (shared-entries guide)))))
           `((name . ,name) (origin . ,kind) (kind . ,(kind-of value))
             (signature . ,(and weft? (cadr row)))
             (arity . ,(arity-of value))
             (documentation . ,(and text (if cut? (string-take text max-documentation) text)))
-            (documentation-truncated . ,(and cut? #t))))))))
+            (documentation-truncated . ,(and cut? #t))
+            ,@(if shared
+                  `((owner . ,(cadddr shared))
+                    ,@(if (exact-integer? (list-ref shared 5)) `((first_shared_at . ,(list-ref shared 5))) '()))
+                  '())))))))
