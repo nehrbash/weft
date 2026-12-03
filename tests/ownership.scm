@@ -42,6 +42,27 @@
 (test-equal "retrying migration does not resurrect a released claim" '() (claims-list path))
 (database-close! path)
 (test-equal "ownership survives connection reopen" '() (claims-list path))
+(let* ((module (resolve-module '(weft transport)))
+       (write (module-ref module 'transport-write)))
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (test-eq "deadline escape abandons a partial database request" 'interrupted
+        (call/cc
+          (lambda (escape)
+            (module-set! module 'transport-write
+              (lambda (connection value)
+                (display "{\"transaction\":" (vector-ref connection 2))
+                (force-output (vector-ref connection 2))
+                (escape 'interrupted)))
+            (database-call path (list (sql-query "SELECT 1")))))))
+    (lambda () (module-set! module 'transport-write write))))
+(test-equal "request after interruption uses a fresh connection" '(#(#(1)))
+  (database-call path (list (sql-query "SELECT 1"))))
+(database-close! path)
+(test-equal "database opens with a captured evaluation error port" '(#(#(1)))
+  (parameterize ((current-error-port (open-output-string)))
+    (database-call path (list (sql-query "SELECT 1")))))
 (database-close! path)
 
 (define legacy-path (string-append directory "/legacy.scm"))

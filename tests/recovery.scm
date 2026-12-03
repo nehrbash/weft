@@ -51,7 +51,9 @@
   (< (string-length (value "(workspace-help 'collaboration)")) 1000))
 (test-equal "oversized peer message rejected" 'error
   (assq-ref (evaluate "(message-post! 'alice 'bob (make-string 4097 #\\x))") 'status))
-(evaluate "(do ((i 0 (+ i 1))) ((= i 130)) (message-post! 'alice 'bob \"bounded\"))")
+(do ((i 0 (+ i 1))) ((= i 130))
+  (unless (eq? 'ok (assq-ref (evaluate "(message-post! 'alice 'bob \"bounded\")") 'status))
+    (error "Message fixture did not complete")))
 (test-equal "peer history is bounded" 128 (value "(length (message-inbox 'bob))"))
 (test-equal "peer result mutation does not alter inbox" "bounded"
   (value "(let ((inbox (message-inbox 'bob))) (string-set! (caddar inbox) 0 #\\X) (caddar (message-inbox 'bob)))"))

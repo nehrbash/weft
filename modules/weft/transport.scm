@@ -25,19 +25,21 @@
 
 (define* (transport-open arguments #:key (environment (environ)))
   (let* ((input (pipe)) (output (pipe))
+         ;; Evaluation capture ports have no file descriptor for spawn.
+         (errors (fdopen (dup 2) "w"))
          (program (transport-program)))
-    (for-each private-port! (list (car input) (cdr input) (car output) (cdr output)))
+    (for-each private-port! (list (car input) (cdr input) (car output) (cdr output) errors))
     (catch #t
       (lambda ()
         (let ((pid (spawn program (cons program arguments)
                           #:environment environment
                           #:input (car input) #:output (cdr output)
-                          #:error (current-error-port))))
-          (close-port (car input)) (close-port (cdr output))
+                          #:error errors)))
+          (close-port (car input)) (close-port (cdr output)) (close-port errors)
           (vector pid (car output) (cdr input) (make-mutex) #f (make-mutex))))
       (lambda args
         (for-each (lambda (port) (false-if-exception (close-port port)))
-                  (list (car input) (cdr input) (car output) (cdr output)))
+                  (list (car input) (cdr input) (car output) (cdr output) errors))
         (apply throw args)))))
 
 (define (transport-read transport)
@@ -47,10 +49,11 @@
 (define (transport-pid transport) (vector-ref transport 0))
 
 (define (transport-write transport value)
-  (with-mutex (vector-ref transport 3)
-    (when (vector-ref transport 4) (error "Transport is closed"))
-    (let ((port (vector-ref transport 2)))
-      (scm->json value port #:unicode #t) (newline port) (force-output port))))
+  (let ((frame (string-append (scm->json-string value #:unicode #t) "\n")))
+    (with-mutex (vector-ref transport 3)
+      (when (vector-ref transport 4) (error "Transport is closed"))
+      (let ((port (vector-ref transport 2)))
+        (display frame port) (force-output port)))))
 
 (define (transport-ready? transport seconds)
   (let* ((port (vector-ref transport 1))
