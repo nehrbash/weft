@@ -4,6 +4,7 @@
   #:use-module (weft database)
   #:use-module (weft daemon)
   #:use-module (weft isolated)
+  #:use-module (weft console)
   #:use-module (weft sessions)
   #:use-module (weft acp-transport)
   #:use-module (ice-9 rdelim)
@@ -12,9 +13,10 @@
   #:use-module (json)
   #:use-module (ice-9 match)
   #:use-module (srfi srfi-1)
-  #:export (main default-socket-path))
+  #:export (main default-socket-path verify-participant-credential))
 
 (define (isolated-socket) (string-append (dirname (default-socket-path)) "/isolated.sock"))
+(define (console-socket) (string-append (isolated-socket) ".console"))
 (define (workspace-directory)
   (string-append (or (getenv "XDG_STATE_HOME")
                      (string-append (getenv "HOME") "/.local/state")) "/weft"))
@@ -56,6 +58,15 @@
           (database-close! pending)
           (database-close! previous))))
     current))
+
+(define (verify-participant-credential credential)
+  "Return the broker's verified context for CREDENTIAL, or #f when the broker owner differs."
+  (let* ((broker (agent-socket-path (default-socket-path)))
+         (reply (agent-request `(("op" . "participant") ("credential" . ,credential)) broker))
+         (sessions (agent-request '(("op" . "sessions")) broker)))
+    (and (equal? (assoc-ref reply "owner") (assoc-ref sessions "owner"))
+         (string? (assoc-ref reply "participant"))
+         reply)))
 
 (define (serve-isolated-workspace)
   (let ((directory (dirname (isolated-socket))))
@@ -120,6 +131,20 @@
                                     (receipt . ,(object->string (assq-ref effect 'receipt))))))
                               (reverse (assq-ref state 'effects))))))))
       (newline) 0)))
+
+(define (broker-sessions)
+  "Hosted sessions the broker has verified, as stage participant hints."
+  (let ((rows (assoc-ref (agent-request '(("op" . "sessions")) (agent-socket-path (default-socket-path)))
+                         "sessions")))
+    (map (lambda (row)
+           `(("id" . ,(or (assoc-ref row "ownerId") (assoc-ref row "sessionId")))
+             ("session" . ,(assoc-ref row "sessionId"))))
+         (if (vector? rows) (vector->list rows) '()))))
+
+(define (stage-bridge)
+  (serve-stage-bridge #:call (owner-stage-call (if (file-exists? (console-socket)) (console-socket) (isolated-socket))
+                                               (owner-token-file))
+                      #:sessions (lambda () (catch #t broker-sessions (lambda _ '())))))
 
 (define (notify-hook provider)
   (let* ((event (json->scm (current-input-port)))
@@ -263,13 +288,16 @@
   "Run standalone MCP, a shared daemon, a bridge, or one Scheme evaluation."
   (define* (connect path #:optional isolated?)
     (serve-stdio #:isolated? isolated?
+                 #:look (and isolated? (lambda (zone) (remote-look path zone)))
                  #:agents (if isolated?
                               (lambda () (remote-agent-list path))
                               (let ((broker (agent-socket-path path)))
                                 (lambda () (agent-request '(("op" . "sessions")) broker))))
                  #:evaluate
                  (lambda (code seconds)
-                   (remote-evaluate path code #:seconds seconds))))
+                   (remote-evaluate path code #:seconds seconds
+                                    #:credential (and isolated? (getenv "WEFT_PARTICIPANT_CREDENTIAL"))
+                                    #:expected-owner (and isolated? (getenv "WEFT_WORKSPACE_OWNER"))))))
   (define (evaluate path code)
     (let ((result (remote-evaluate path code)))
       (write result)
@@ -278,6 +306,9 @@
   (match args
     (("agent" . rest) (agent-command rest))
     (("agent-bridge") (agent-bridge))
+    (("stage-bridge") (stage-bridge))
+    (("stage-connect") (stage-bridge))
+    (("stage-connect" host) (stage-connect host))
     (("acp" . rest) (acp-command rest))
     (() (serve-stdio #:initialize initialize) 0)
     (("standalone") (serve-stdio #:initialize initialize) 0)
@@ -291,7 +322,10 @@
     (("connect" path) (connect path) 0)
     (("workspace-daemon")
      (prepare-workspace!)
-     (serve-isolated-workspace) 0)
+     (parameterize ((participant-verifier verify-participant-credential)
+                    (console-socket-path (console-socket)))
+       (serve-isolated-workspace))
+     0)
     (("connect-workspace") (connect (isolated-socket) #t) 0)
     (("workspace-eval" code) (evaluate (isolated-socket) code))
     (("owner" "inspect") (owner 'inspect '()))
@@ -356,6 +390,6 @@
                          (string->symbol decision))))
     (("eval" code) (evaluate (default-socket-path) code))
     (("eval" path code) (evaluate path code))
-    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
+    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
                 (current-error-port))
        2)))

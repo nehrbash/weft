@@ -36,6 +36,9 @@ async fn main() {
         Some("ssh") if args.len() == 2 || args.len() == 3 => {
             ssh::run(&args[1], args.get(2).map_or("ssh", String::as_str)).await
         }
+        Some("stage-ssh") if args.len() == 2 || args.len() == 3 => {
+            ssh::run_stage(&args[1], args.get(2).map_or("ssh", String::as_str)).await
+        }
         Some("stdio") if args.get(1).map(String::as_str) == Some("--") && args.len() > 2 => {
             stdio::run(&args[2..]).await
         }

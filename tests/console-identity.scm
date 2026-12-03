@@ -1,0 +1,92 @@
+(use-modules (weft daemon) (ice-9 ftw) (srfi srfi-64))
+
+(test-begin "console-identity")
+(define runner (test-runner-current))
+(define directory (mkdtemp "/tmp/weft-identity-XXXXXX"))
+(define socket (string-append directory "/isolated.sock"))
+(define child #f)
+
+(define* (evaluator code seconds #:optional context)
+  (when (equal? code "(sleep)") (sleep 2))
+  `((generation . "g1") (status . ok)
+    (value . ,(cond ((not context) "anonymous")
+                    ((assoc-ref context "verified")
+                     (string-join (list (assoc-ref context "participant") (assoc-ref context "sessionId")
+                                        (assoc-ref context "credentialId") (assoc-ref context "owner")) "|"))
+                    (else "unverified")))
+    (output . "") (truncated . #f) (stage-ops . "queued")))
+
+(define (console-evaluator code seconds)
+  `((generation . "g1") (status . ok) (value . ,code) (output . "") (truncated . #f)))
+
+(define (verify credential)
+  (cond ((equal? credential "good")
+         '(("participant" . "claude:abc") ("sessionId" . "s1") ("provider" . "claude")
+           ("credentialId" . "cid") ("owner" . "me")))
+        ((equal? credential "broken") (error "broker unreachable"))
+        ((equal? credential "foreign") #f)
+        (else (error "Invalid participant credential"))))
+
+(force-output)
+(set! child (primitive-fork))
+(when (zero? child)
+  (catch #t
+    (lambda ()
+      (parameterize ((participant-verifier verify))
+        (serve-workspace socket #:evaluator evaluator
+                         #:console-path (string-append socket ".console") #:console-evaluator console-evaluator
+                         #:look (lambda (zone) `(("zone" . ,(or zone "all")) ("render_seq" . 3)))))
+      (primitive-exit 0))
+    (lambda args (write args (current-error-port)) (primitive-exit 1))))
+(let loop ((remaining 250))
+  (unless (and (file-exists? socket)
+               (catch #t (lambda () (remote-evaluate socket "#t") #t) (lambda _ #f)))
+    (when (zero? remaining) (error "Host did not start"))
+    (usleep 20000) (loop (- remaining 1))))
+
+(dynamic-wind
+  (lambda () #t)
+  (lambda ()
+    (let ((good (remote-evaluate socket "x" #:credential "good")))
+      (test-equal "the evaluator receives the full host-verified context" "claude:abc|s1|cid|me"
+        (assq-ref good 'value))
+      (test-equal "the verified participant is reported" "claude:abc" (assq-ref good 'participant)))
+    (test-equal "queued sandbox stage ops survive the reply filter" "queued"
+      (assq-ref (remote-evaluate socket "x") 'stage-ops))
+    (test-equal "look is read-only and needs no credential" '("a" 3)
+      (let ((data (remote-look socket "a"))) (list (assoc-ref data "zone") (assoc-ref data "render_seq"))))
+    (test-equal "look without a zone reads everything" "all" (assoc-ref (remote-look socket) "zone"))
+    (test-assert "an oversized zone is refused"
+      (catch #t (lambda () (remote-look socket (make-string 200 #\z)) #f) (lambda _ #t)))
+    (let ((none (remote-evaluate socket "x")))
+      (test-equal "no credential is anonymous" "anonymous" (assq-ref none 'value))
+      (test-assert "anonymous evaluation reports no error" (not (assq-ref none 'credential-error))))
+    (for-each
+      (lambda (credential)
+        (let ((reply (remote-evaluate socket "x" #:credential credential)))
+          (test-equal (string-append credential " credential is marked unverified, not anonymous") "unverified"
+            (assq-ref reply 'value))
+          (test-assert (string-append credential " credential failure is visible")
+            (string? (assq-ref reply 'credential-error)))))
+      '("foreign" "broken" "forged"))
+    (let ((reply (remote-evaluate socket "WEFT-OWNER {}" #:credential "good")))
+      (test-equal "owner-channel requests never take a participant" "anonymous" (assq-ref reply 'value)))
+    (let* ((console (string-append socket ".console"))
+           (started (get-internal-real-time))
+           (pid (primitive-fork)))
+      (when (zero? pid)
+        (remote-evaluate socket "(sleep)" #:seconds 10) (primitive-exit 0))
+      (usleep 300000)
+      (let ((reply (remote-evaluate console "owner-control" #:seconds 5))
+            (elapsed (/ (- (get-internal-real-time) started) (/ internal-time-units-per-second 1000.))))
+        (test-equal "the console listener answers while an agent evaluation is running" "owner-control"
+          (assq-ref reply 'value))
+        (test-assert "owner request is served in under 700 ms of a 2 s evaluation" (< elapsed 700)))
+      (waitpid pid)))
+  (lambda ()
+    (kill child SIGTERM) (waitpid child)
+    (ftw directory (lambda (name stat flag) (unless (eq? flag 'directory) (false-if-exception (delete-file name))) #t))
+    (false-if-exception (rmdir directory))))
+
+(test-end "console-identity")
+(exit (if (zero? (test-runner-fail-count runner)) 0 1))

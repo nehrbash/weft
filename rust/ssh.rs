@@ -8,8 +8,9 @@ use tokio::{
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const REMOTE_COMMAND: &str = "exec \"$HOME/.guix-home/profile/bin/weft\" agent-bridge";
+const STAGE_COMMAND: &str = "exec \"$HOME/.guix-home/profile/bin/weft\" stage-bridge";
 
-fn arguments(host: &str) -> io::Result<Vec<&str>> {
+fn arguments<'a>(host: &'a str, remote: &'a str) -> io::Result<Vec<&'a str>> {
     if host.is_empty()
         || host.len() > 255
         || host.starts_with('-')
@@ -36,12 +37,13 @@ fn arguments(host: &str) -> io::Result<Vec<&str>> {
         "ServerAliveCountMax=2",
         "--",
         host,
-        REMOTE_COMMAND,
+        remote,
     ])
 }
 
 async fn relay<R, W>(
     host: &str,
+    remote: &str,
     program: &str,
     input: &mut R,
     output: &mut W,
@@ -55,7 +57,7 @@ where
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut command = Command::new(program);
     command
-        .args(arguments(host)?)
+        .args(arguments(host, remote)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -125,6 +127,20 @@ where
 pub async fn run(host: &str, program: &str) -> io::Result<()> {
     relay(
         host,
+        REMOTE_COMMAND,
+        program,
+        &mut BufReader::new(tokio::io::stdin()),
+        &mut tokio::io::stdout(),
+        EXCHANGE_TIMEOUT,
+    )
+    .await
+}
+
+/// Relay owner stage frames to `weft stage-bridge` on HOST; one reply per request.
+pub async fn run_stage(host: &str, program: &str) -> io::Result<()> {
+    relay(
+        host,
+        STAGE_COMMAND,
         program,
         &mut BufReader::new(tokio::io::stdin()),
         &mut tokio::io::stdout(),
@@ -182,12 +198,20 @@ mod tests {
             "redfish$(id)",
             "redfish\nwhoami",
         ] {
-            assert!(arguments(host).is_err(), "{host}");
+            assert!(arguments(host, REMOTE_COMMAND).is_err(), "{host}");
         }
         assert_eq!(
-            arguments("owner@redfish").unwrap().last(),
+            arguments("owner@redfish", REMOTE_COMMAND).unwrap().last(),
             Some(&REMOTE_COMMAND)
         );
+    }
+
+    #[test]
+    fn stage_relay_runs_the_stage_bridge_with_the_same_hardening() {
+        let args = arguments("owner@redfish", STAGE_COMMAND).unwrap();
+        assert_eq!(args.last(), Some(&STAGE_COMMAND));
+        assert!(args.contains(&"BatchMode=yes") && args.contains(&"StrictHostKeyChecking=yes"));
+        assert!(STAGE_COMMAND.ends_with("weft\" stage-bridge"));
     }
 
     #[tokio::test]
@@ -199,6 +223,7 @@ mod tests {
         let task = tokio::spawn(async move {
             relay(
                 "owner@redfish",
+                REMOTE_COMMAND,
                 &program,
                 &mut BufReader::new(input),
                 &mut output,
@@ -229,7 +254,10 @@ mod tests {
         task.await.unwrap().unwrap();
         assert_eq!(
             fs::read_to_string(fixture.0.join("args")).unwrap(),
-            arguments("owner@redfish").unwrap().join("\n") + "\n"
+            arguments("owner@redfish", REMOTE_COMMAND)
+                .unwrap()
+                .join("\n")
+                + "\n"
         );
         let pid: i32 = fs::read_to_string(fixture.0.join("pid"))
             .unwrap()
@@ -248,6 +276,7 @@ mod tests {
         let task = tokio::spawn(async move {
             relay(
                 "redfish",
+                REMOTE_COMMAND,
                 &program,
                 &mut BufReader::new(input),
                 &mut output,
@@ -285,6 +314,7 @@ mod tests {
         let task = tokio::spawn(async move {
             relay(
                 "redfish",
+                REMOTE_COMMAND,
                 &program,
                 &mut BufReader::new(input),
                 &mut output,

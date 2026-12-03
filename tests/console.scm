@@ -1,0 +1,400 @@
+(use-modules (rnrs bytevectors) (weft console) (weft daemon) (weft transport) (ice-9 rdelim) (ice-9 ftw)
+             (json) (srfi srfi-1) (srfi srfi-64))
+
+(test-begin "console")
+(define root (dirname (dirname (canonicalize-path (current-filename)))))
+(define directory (mkdtemp "/tmp/weft-console-XXXXXX"))
+
+;; Fake host domain: stage-expect checks the generation inside the dispatch, as the host does.
+(define (make-domain)
+  (let ((generation "g1") (revision 1) (epoch 0) (driver #f) (log '()) (stale 0))
+    (define (snapshot)
+      `(("ok" . #t) ("revision" . ,revision)
+        ("value" . (("protocol" . "weft-stage/1") ("generation" . ,generation) ("revision" . ,revision)
+                    ("zones" . #()) ("layout" . #()) ("routes" . #())
+                    ("control" . (("locked" . #f) ("driver" . ,(or driver 'null)) ("epoch" . ,epoch)))))))
+    (define (ok value) `(("ok" . #t) ("value" . ,value) ("revision" . ,revision)))
+    (define (run op args)
+      (set! log (cons (cons op args) log))
+      (cond
+        ((equal? op "snapshot") (snapshot))
+        ((equal? op "take-control") (set! epoch (+ epoch 1)) (set! driver "owner") (ok epoch))
+        ((equal? op "release") (set! driver #f) (ok #t))
+        ((equal? op "lock") (set! driver #f) (ok #t))
+        ((equal? op "input") (set! revision (+ revision 1)) (ok #t))
+        ((equal? op "layout") `(("ok" . #f) ("code" . "stale-epoch") ("message" . "lease fenced")))
+        ((equal? op "join")
+         (if (equal? (car args) "bad")
+             `(("ok" . #f) ("code" . "unverified") ("message" . "no such session"))
+             (ok #t)))
+        (else (ok #t))))
+    (define (call op args connection)
+      (cond ((equal? op "stage-expect")
+             (if (equal? (car args) generation)
+                 (run (cadr args) (cddr args))
+                 (begin (set! stale (+ stale 1))
+                        `(("ok" . #f) ("code" . "stale-generation") ("message" . "stage restarted")))))
+            (else (run op args))))
+    (lambda (what)
+      (case what
+        ((call) call) ((log) (reverse log)) ((driver) driver) ((stale) stale)
+        ((bump) (set! generation "g2") (set! revision (+ revision 1)) (set! driver #f))
+        ((count) (lambda (name) (length (filter (lambda (entry) (equal? name (car entry))) log))))))))
+
+(define (session input-lines domain)
+  (let* ((input (open-input-string (string-append (string-join input-lines "\n") "\n")))
+         (output (open-output-string)))
+    (serve-stage-bridge #:call (domain 'call) #:input input #:output output
+                        #:sessions (lambda () '((("id" . "claude:1")))))
+    (map json-string->scm
+         (filter (lambda (line) (not (string-null? line)))
+                 (string-split (get-output-string output) #\newline)))))
+
+(define (frame id method . params)
+  (scm->json-string `(("id" . ,id) ("method" . ,method) ("params" . ,params))))
+(define (ok? reply) (assoc-ref reply "ok"))
+(define (code reply) (assoc-ref (assoc-ref reply "error") "code"))
+
+(define act-args '(("generation" . "g1") ("zone" . "a") ("revision" . 1) ("port" . "submit") ("value" . "x")))
+(define (act . override) (apply frame 9 "act" (append override (filter (lambda (e) (not (assoc (car e) override))) act-args))))
+
+(let* ((domain (make-domain))
+       (replies (session (list (frame 1 "hello")
+                               (act)
+                               (frame 3 "snapshot")
+                               (act)
+                               (frame 6 "route" '("generation" . "g1") '("op" . "bogus"))
+                               (frame 5 "layout" '("epoch" . 0) '("generation" . "g1")
+                                      (cons "layout" (vector '(("zone" . "a") ("x" . 0) ("y" . 0) ("width" . 1) ("height" . 1))))))
+                         domain)))
+  (test-equal "hello names the protocol and owner channel"
+    '("weft-stage/1" "owner") (let ((r (assoc-ref (car replies) "result")))
+                                (list (assoc-ref r "protocol") (assoc-ref r "channel"))))
+  (test-equal "mutation before a snapshot is refused" "baseline-required" (code (cadr replies)))
+  (test-assert "snapshot yields the stage" (assoc-ref (assoc-ref (caddr replies) "result") "generation"))
+  (test-assert "mutation after snapshot succeeds" (ok? (cadddr replies)))
+  (test-equal "domain refusal code returns to the viewer" "stale-epoch" (code (list-ref replies 5)))
+  (test-equal "bad args are refused locally" "bad-args" (code (list-ref replies 4)))
+  (test-equal "act became a positional input op" '("input" "g1" "a" 1 "submit" "x")
+    (find (lambda (entry) (equal? "input" (car entry))) (domain 'log)))
+  (test-equal "refused mutation never reached the domain" 1 ((domain 'count) "input")))
+
+(let* ((domain (make-domain))
+       (replies (session (list (frame 1 "snapshot") (act '("generation" . "g0")) (act)) domain)))
+  (test-equal "stale generation refused before the domain" "stale-generation" (code (cadr replies)))
+  (test-equal "stale error clears the baseline; the retry is not replayed" "baseline-required"
+    (code (caddr replies)))
+  (test-equal "no action reached the domain" 0 ((domain 'count) "input")))
+
+(let* ((domain (make-domain))
+       (replies (session (list (frame 1 "snapshot")
+                               (frame 2 "control" '("generation" . "g1") '("op" . "take"))
+                               (act '("owner" . "me"))
+                               (act '("token" . "x"))
+                               (frame 5 "evaluate")
+                               "{not json"
+                               "[1]")
+                         domain)))
+  (test-assert "owner takes control" (ok? (cadr replies)))
+  (test-equal "forged owner field denied" "forged-authority" (code (caddr replies)))
+  (test-equal "forged token field denied" "forged-authority" (code (cadddr replies)))
+  (test-equal "arbitrary methods are not exposed" "unknown-method" (code (list-ref replies 4)))
+  (test-equal "bad JSON is a reply, not a crash" "bad-request" (code (list-ref replies 5)))
+  (test-equal "nothing forged reached the domain" 0 ((domain 'count) "input")))
+
+;; Host restarts after the snapshot: the host refuses every mutation atomically.
+(for-each
+  (lambda (case)
+    (let* ((domain (make-domain)) (inner (domain 'call)) (snapshots 0)
+           (call (lambda (op args connection)
+                   (let ((reply (inner op args connection)))
+                     (when (equal? op "snapshot")
+                       (set! snapshots (+ snapshots 1))
+                       (when (= snapshots 1) (domain 'bump)))
+                     reply)))
+           (output (open-output-string)))
+      (serve-stage-bridge #:call call #:output output
+        #:input (open-input-string (string-append (frame 1 "snapshot") "\n" (car (cdr case)) "\n")))
+      (let ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline))))
+        (test-equal (string-append "restart between snapshot and " (car case) " is refused by the host")
+          "stale-generation" (code (cadr replies)))
+        (test-equal (string-append "restarted host applied no " (car case)) 0 ((domain 'count) (caddr case))))))
+  (list (list "control" (frame 2 "control" '("generation" . "g1") '("op" . "take")) "take-control")
+        (list "answer" (frame 2 "answer" '("generation" . "g1") '("id" . "q") '("answer" . "yes")) "answer")
+        (list "layout" (frame 2 "layout" '("generation" . "g1") '("epoch" . 0) (cons "layout" #())) "layout")
+        (list "route" (frame 2 "route" '("generation" . "g1") '("op" . "remove") '("epoch" . 0) '("route" . "r")) "disconnect")
+        (list "input" (frame 2 "act" '("generation" . "g1") '("zone" . "a") '("revision" . 1) '("port" . "p") '("value" . 1)) "input")))
+
+;; Owner takeover does not outlive its bridge; a deliberate lock does.
+(let ((domain (make-domain)))
+  (session (list (frame 1 "snapshot") (frame 2 "control" '("generation" . "g1") '("op" . "take"))) domain)
+  (test-equal "bridge EOF released the owner takeover" 1 ((domain 'count) "release")))
+(let ((domain (make-domain)))
+  (session (list (frame 1 "snapshot") (frame 2 "control" '("generation" . "g1") '("op" . "take"))
+                 (frame 3 "control" '("generation" . "g1") '("op" . "lock"))) domain)
+  (test-equal "bridge EOF leaves a deliberate lock alone" 0 ((domain 'count) "release")))
+
+;; Missing provenance is reported, not skipped; the bridge never joins participants itself.
+(let* ((domain (make-domain)) (output (open-output-string))
+       (inner (domain 'call))
+       (call (lambda (op args connection)
+               (let ((reply (inner op args connection)))
+                 (if (equal? op "snapshot")
+                     (let* ((value (assoc-ref reply "value")))
+                       `(("ok" . #t) ("revision" . 1)
+                         ("value" . ,(acons "participants"
+                                            (vector '(("id" . "owner") ("kind" . "owner") ("verified" . #t))
+                                                    '(("id" . "agent:sandbox") ("kind" . "agent") ("verified" . #f))
+                                                    '(("id" . "claude:ok") ("kind" . "agent") ("verified" . #t)))
+                                            (alist-delete "participants" value)))))
+                     reply)))))
+  (serve-stage-bridge #:call call #:output output
+    #:input (open-input-string (string-append (frame 1 "hello") "\n" (frame 2 "snapshot") "\n")))
+  (let* ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline)))
+         (provenance (assoc-ref (assoc-ref (cadr replies) "result") "provenance")))
+    (test-equal "only the unverified agent is listed" '("agent:sandbox")
+      (map (lambda (p) (assoc-ref p "id")) (vector->list (assoc-ref provenance "unverified"))))
+    (test-equal "broker is reachable" "ok" (assoc-ref provenance "broker"))
+    (test-equal "the bridge never joins participants (re-join would revoke leases)" 0 ((domain 'count) "join"))))
+(let* ((domain (make-domain)) (output (open-output-string)))
+  (serve-stage-bridge #:call (domain 'call) #:output output
+    #:sessions (lambda () (error "broker down"))
+    #:input (open-input-string (string-append (frame 1 "hello") "\n" (frame 2 "snapshot") "\n")))
+  (test-equal "an unreachable broker is visible" "unavailable"
+    (assoc-ref (assoc-ref (assoc-ref (cadr (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline))) "result") "provenance") "broker")))
+
+;; decide fences on the workspace generation; render reports carry the bridge's viewer id and a validated PNG.
+(define png "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+(let* ((domain (make-domain)) (inner (domain 'call)) (seen '())
+       (call (lambda (op args connection)
+               (set! seen (cons (list op args connection) seen))
+               (if (equal? op "snapshot")
+                   `(("ok" . #t) ("revision" . 1)
+                     ("value" . (("generation" . "g1") ("workspace" . "w1") ("revision" . 1))))
+                   (inner op args connection))))
+       (output (open-output-string)))
+  (define (report . inspection)
+    (frame 4 "renderer-report" '("generation" . "g1") '("zone" . "a") '("revision" . 1) '("state" . "presented") '("status" . "ok")
+           '("summary" . "drawn") '("errors" . #()) (cons "inspection" (apply list inspection))))
+  (serve-stage-bridge #:call call #:output output
+    #:input (open-input-string
+              (string-append
+                (frame 1 "snapshot") "\n"
+                (frame 2 "decide" '("generation" . "w0") '("id" . 1) '("expected" . "(notify \"x\")") '("decision" . "approve")) "\n"
+                (frame 3 "decide" '("generation" . "w1") '("id" . 1) '("expected" . "(notify \"x\")") '("decision" . "approve")) "\n"
+                (report `("mime" . "image/png") `("base64" . ,png) '("width" . 1) '("height" . 1)) "\n"
+                (report `("mime" . "image/png") `("base64" . "not a png") '("width" . 1) '("height" . 1)) "\n"
+                (report `("mime" . "image/png") `("base64" . ,png) '("width" . 1) '("height" . 1) '("path" . "/etc/passwd")) "\n"
+                (report `("mime" . "image/jpeg") `("base64" . ,png) '("width" . 1) '("height" . 1)) "\n")))
+  (let ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline))))
+    (test-equal "decide with a stale workspace generation is refused" "stale-generation" (code (cadr replies)))
+    (test-equal "the retry after a stale error needs a new baseline" "baseline-required" (code (caddr replies)))
+    (test-equal "report after the stale error also needs a baseline" "baseline-required" (code (cadddr replies))))
+  (let* ((output (open-output-string)))
+    (serve-stage-bridge #:call call #:output output
+      #:input (open-input-string
+                (string-append
+                  (frame 1 "snapshot") "\n"
+                  (frame 3 "decide" '("generation" . "w1") '("id" . 1) '("expected" . "(notify \"x\")") '("decision" . "approve")) "\n"
+                  (report `("mime" . "image/png") `("base64" . ,png) '("width" . 1) '("height" . 1)) "\n"
+                  (report `("mime" . "image/png") `("base64" . "not a png") '("width" . 1) '("height" . 1)) "\n"
+                  (report `("mime" . "image/png") `("base64" . ,png) '("width" . 1) '("height" . 1) '("path" . "/etc/passwd")) "\n"
+                  (report `("mime" . "image/jpeg") `("base64" . ,png) '("width" . 1) '("height" . 1)) "\n")))
+    (let ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline))))
+      (test-assert "decide with the workspace generation reaches the host" (ok? (cadr replies)))
+      (test-assert "a PNG inspection is accepted" (ok? (caddr replies)))
+      (test-equal "non-PNG bytes are refused" "bad-args" (code (cadddr replies)))
+      (test-equal "a path field is refused" "bad-args" (code (list-ref replies 4)))
+      (test-equal "a non-PNG mime is refused" "bad-args" (code (list-ref replies 5)))
+      (let ((entry (find (lambda (e) (equal? "stage-expect" (car e))) (reverse seen))))
+        (test-assert "report-render got the bridge connection id as viewer and the artifact"
+          (let ((args (find (lambda (e) (and (equal? "stage-expect" (car e)) (equal? "render-report" (car (cdr (car (cdr e)))))))
+                            (reverse seen))))
+            (and args
+                 (let ((operation (cdr (car (cdr args)))))
+                   (and (equal? "render-report" (car operation))
+                        (string-prefix? "conn-" (list-ref operation 1))
+                        (equal? '("hearth-overlay") (list (assoc-ref (list-ref operation 8) "source")))
+                        (equal? png (assoc-ref (list-ref operation 8) "png")))))))))))
+
+;; Reconnect: a second connection starts without baseline.
+(let* ((domain (make-domain)))
+  (session (list (frame 1 "snapshot")) domain)
+  (let ((replies (session (list (act) (frame 2 "snapshot")) domain)))
+    (test-equal "fresh connection needs a baseline" "baseline-required" (code (car replies)))
+    (test-assert "reconnect snapshot recovers state" (ok? (cadr replies)))))
+
+;; wait: bounded, polls short snapshots, wakes on change.
+(let* ((domain (make-domain)) (naps 0) (now 0) (calls 0)
+       (inner (domain 'call))
+       (call (lambda (op args connection)
+               (when (equal? op "snapshot") (set! calls (+ calls 1)))
+               (when (= calls 4) (domain 'bump))
+               (inner op args connection)))
+       (output (open-output-string)))
+  (serve-stage-bridge #:call call #:clock (lambda () now) #:pause (lambda () (set! now (+ now 0.1)))
+                      #:input (open-input-string
+                                (string-append (frame 1 "wait" '("generation" . "g1") '("revision" . 1) '("seconds" . 100)) "\n"
+                                               (frame 2 "wait" '("generation" . "g2") '("revision" . 99) '("seconds" . 0)) "\n"))
+                      #:output output)
+  (let ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline))))
+    (test-equal "wait wakes on a moved revision" "g2"
+      (assoc-ref (assoc-ref (car replies) "result") "generation"))
+    (test-equal "wait polls are short snapshots, never one long call" #t (< 3 calls 8))
+    (test-assert "wait with a moved baseline returns immediately" (ok? (cadr replies)))))
+
+(let* ((now 0) (output (open-output-string)) (inner (make-domain)))
+  (serve-stage-bridge #:call (inner 'call) #:clock (lambda () now) #:pause (lambda () (set! now (+ now 1)))
+                      #:input (open-input-string (string-append (frame 1 "wait" '("generation" . "g1") '("revision" . 1) '("seconds" . 100)) "\n"))
+                      #:output output)
+  (test-equal "wait is capped at six seconds" #t (<= now 7)))
+
+(define (utf8-size text) (bytevector-length (string->utf8 text)))
+(define (replies-of output)
+  (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline)))
+
+(let* ((huge (make-string (+ max-stage-frame 10) #\a))
+       (multibyte (make-string 600000 #\é))
+       (output (open-output-string))
+       (domain (make-domain)))
+  (serve-stage-bridge #:call (domain 'call) #:output output
+    #:input (open-input-string
+              (string-append (string-append "{\"id\":1,\"method\":\"" huge "\"}") "\n"
+                             (string-append "{\"id\":2,\"method\":\"" multibyte "\"}") "\n"
+                             (frame 3 "snapshot") "\n")))
+  (let ((replies (replies-of output)))
+    (test-equal "oversized ASCII frame refused" "frame-too-large" (code (car replies)))
+    (test-assert "600000 two-byte characters exceed the byte limit though under it in characters"
+      (< 600000 max-stage-frame (utf8-size multibyte)))
+    (test-equal "oversized multibyte frame refused" "frame-too-large" (code (cadr replies)))
+    (test-assert "the bridge recovers and answers the next request" (ok? (caddr replies)))
+    (test-equal "no extra replies for the drained frames" 3 (length replies))))
+
+(let* ((big-id (make-string 300000 #\i))
+       (calls 0) (domain (make-domain)) (inner (domain 'call))
+       (call (lambda (op args connection)
+               (if (and (equal? op "snapshot") (= 0 calls))
+                   (begin (set! calls 1)
+                          `(("ok" . #t) ("revision" . 1)
+                            ("value" . (("generation" . "g1") ("zones" . #((("id" . "z") ("data" . ,(make-string 600000 #\é)))))))))
+                   (inner op args connection))))
+       (output (open-output-string)))
+  (serve-stage-bridge #:call call #:output output
+    #:input (open-input-string
+              (string-append (scm->json-string `(("id" . ,big-id) ("method" . "snapshot"))) "\n"
+                             (scm->json-string '(("id" . 2) ("method" . "snapshot"))) "\n"
+                             (frame 3 "snapshot") "\n")))
+  (let* ((text (get-output-string output))
+         (lines (string-split (string-trim-right text) #\newline))
+         (replies (map json-string->scm lines)))
+    (test-assert "every reply frame is within the byte limit" (every (lambda (l) (< (utf8-size l) max-stage-frame)) lines))
+    (test-equal "an oversized domain reply becomes a small error" "frame-too-large" (code (car replies)))
+    (test-assert "the error is small" (< (utf8-size (car lines)) 512))
+    (test-equal "an oversized caller id is not echoed" 'null (assoc-ref (car replies) "id"))
+    (test-assert "the next request is served normally" (ok? (cadr replies)))
+    (test-assert "no truncated JSON: every line parses" (= 3 (length replies)))))
+
+;; Owner channel: token file holder only, through the real daemon transport.
+(define token-file (string-append directory "/owner-token"))
+(call-with-output-file token-file (lambda (port) (display (make-string 64 #\a) port) (newline port)))
+(chmod token-file #o600)
+(define socket (string-append directory "/isolated.sock"))
+(use-modules (weft state))
+(define (host-evaluate code seconds . participant)
+  (if (not (string-prefix? "WEFT-OWNER " code))
+      '((generation . "g1") (status . ok) (value . "#t") (output . "") (truncated . #f))
+      (let* ((request (json-string->scm (substring code 11)))
+             (token (assoc-ref request "token")))
+        (catch #t
+          (lambda ()
+            (unless (equal? token (make-string 64 #\a)) (error "Owner authentication failed"))
+            (let ((arguments (decode-data (assoc-ref request "arguments")))
+                  (operation (assoc-ref request "operation")))
+              (define (json value) `((generation . "g1") (status . ok) (value . ,(scm->json-string value))))
+              (cond ((equal? operation "stage-snapshot")
+                     (json '(("generation" . "g1") ("revision" . 5) ("echo" . "snapshot"))))
+                    ((equal? operation "stage-expect")
+                     (unless (equal? (car arguments) "g1") (error "stage-failure"))
+                     (if (eq? (cadr arguments) 'layout)
+                         (error "stale-epoch: lease fenced")
+                         (json '(("ok" . #f) ("code" . "locked") ("message" . "held")))))
+                    (else (error "wrong operation")))))
+          (lambda args `((generation . "g1") (status . error) (value . ,(object->string args))))))))
+
+(define child #f)
+(force-output)
+(set! child (primitive-fork))
+(when (zero? child)
+  (catch #t
+    (lambda () (serve-workspace socket #:evaluator host-evaluate) (primitive-exit 0))
+    (lambda args (write args (current-error-port)) (primitive-exit 1))))
+(let loop ((remaining 250))
+  (unless (and (file-exists? socket)
+               (catch #t (lambda () (remote-evaluate socket "#t") #t) (lambda _ #f)))
+    (when (zero? remaining) (error "Host did not start"))
+    (usleep 20000) (loop (- remaining 1))))
+
+(dynamic-wind
+  (lambda () #t)
+  (lambda ()
+    (let ((call (owner-stage-call socket token-file)))
+      (let ((result (call "snapshot" '() "conn-1")))
+        (test-equal "owner channel returns the domain dispatch result" "snapshot"
+          (assoc-ref (assoc-ref result "value") "echo")))
+      (test-equal "thrown domain error code survives the channel" "stale-epoch"
+        (catch 'stage-failure (lambda () (call "stage-expect" '("g1" "layout" 0 ()) "conn-1")) (lambda (key code message) code)))
+      (test-equal "an atomic generation check can refuse at the host boundary" "locked"
+        (assoc-ref (call "stage-expect" '("g1" "input" "g1" "a" 1 "p" 1) "conn-1") "code")))
+    (let ((bad (string-append directory "/bad-token")))
+      (call-with-output-file bad (lambda (port) (display (make-string 64 #\b) port) (newline port)))
+      (chmod bad #o600)
+      (test-equal "a caller without the owner token is denied" "domain-error"
+        (catch 'stage-failure
+          (lambda () ((owner-stage-call socket bad) "snapshot" '() "conn-2"))
+          (lambda (key code message) code))))
+
+    ;; Remote viewer: fixed-argv ssh stand-in running the bridge on "the host".
+    (let* ((ssh (string-append directory "/ssh"))
+           (argv (string-append directory "/argv"))
+           (script (string-append directory "/host-bridge.scm")))
+      (call-with-output-file script
+        (lambda (port)
+          (write `(begin
+                    (use-modules (weft console) (weft daemon))
+                    (serve-stage-bridge
+                      #:call (owner-stage-call ,socket ,token-file)))
+                 port)))
+      (call-with-output-file ssh
+        (lambda (port)
+          (format port "#!/bin/sh\nprintf '%s\\n' \"$@\" > ~a\nexec guile --no-auto-compile -L ~a/modules ~a\n"
+                  argv root script)))
+      (chmod ssh #o700)
+      (let ((viewer (transport-open (list "stage-ssh" "owner@redfish" ssh))))
+        (transport-write viewer '(("id" . 1) ("method" . "hello")))
+        (let ((hello (transport-read viewer)))
+          (test-equal "remote hello over ssh" "weft-stage/1"
+            (assoc-ref (assoc-ref hello "result") "protocol")))
+        (transport-write viewer '(("id" . 2) ("method" . "snapshot") ("params" . (("since" . 1)))))
+        (let ((snapshot (transport-read viewer)))
+          (test-assert "remote snapshot reaches the host owner channel"
+            (equal? "snapshot" (assoc-ref (assoc-ref snapshot "result") "echo"))))
+        (transport-write viewer '(("id" . 3) ("method" . "layout")
+                                  ("params" . (("generation" . "g1") ("epoch" . 0) ("layout" . #())))))
+        (test-equal "host domain failure returns to the viewer" "stale-epoch"
+          (code (transport-read viewer)))
+        (transport-close viewer)
+        (let ((args (call-with-input-file argv (lambda (port) (let loop ((l (read-line port)) (a '()))
+                                                                (if (eof-object? l) (reverse a) (loop (read-line port) (cons l a))))))))
+          (test-equal "fixed ssh argv ends with host and stage-bridge command"
+            '("--" "owner@redfish")
+            (list-head (list-tail args (- (length args) 3)) 2))
+          (test-assert "remote command is the stage bridge"
+            (string-contains (last args) "weft\" stage-bridge"))))))
+  (lambda ()
+    (kill child SIGTERM) (waitpid child)
+    (ftw directory (lambda (name stat flag) (unless (eq? flag 'directory) (false-if-exception (delete-file name))) #t))
+    (false-if-exception (rmdir directory))))
+
+(define runner (test-runner-current))
+(test-end "console")
+(exit (if (zero? (test-runner-fail-count runner)) 0 1))

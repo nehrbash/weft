@@ -8,13 +8,14 @@
   #:use-module (weft orchestration)
   #:use-module (weft state)
   #:use-module (weft advice)
+  #:use-module (weft stage)
   #:use-module (srfi srfi-1)
   #:use-module (ice-9 match)
   #:export (make-workspace workspace-evaluate workspace-help workspace-state
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -27,7 +28,11 @@
   (snapshot workspace-snapshot set-workspace-snapshot!)
   (isolated workspace-isolated?)
   (effects workspace-effects set-workspace-effects!)
-  (external-persistence workspace-external-persistence?))
+  (external-persistence workspace-external-persistence?)
+  (stage workspace-stage)
+  (actor workspace-actor set-workspace-actor!)
+  (stage-ops workspace-stage-ops set-workspace-stage-ops!)
+  (mirror workspace-mirror set-workspace-mirror!))
 
 (define (checkpoint! workspace)
   (when (workspace-path workspace)
@@ -66,7 +71,8 @@
 (define (workspace-help workspace)
   "Describe this workspace's available operations and authority."
   (append
-    '((evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change.")
+    '((stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. Stage input, answers and render reports are owner-channel only.")
+      (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change.")
       (saved . "(saved-set! 'name value) persists data; (saved-ref 'name) reads it, returning #f when absent or an optional fallback argument. (saved-cas! 'name expected replacement) atomically updates an existing saved value only if equal? to expected, returning #t or #f on conflict; re-read on conflict. saved-define! takes a name and quoted expression; saved-list inspects definitions; saved-remove! stops restoring one. Recovery evaluates saved expressions: keep them free of external effects. %weft-messages is reserved for the shared inbox.")
       (zones . "(zone-set! 'name TYPE DATA) publishes a zone. Examples: (zone-set! 'status 'text \"Ready\"), (zone-set! 'passed 'metric 5), (zone-set! 'checks 'table '((case result) (one pass))), (zone-set! 'flow 'wiring '((build test))). Metric accepts one number or string, not an alist; use a table for multiple counts. (zone-ref 'name) reads data, returning #f when absent or an optional fallback. zone-list lists zones; zone-remove! removes one.")
       (collaboration . "Use the same endpoint: weft-workspace and trusted weft have separate state. (message-post! 'alice 'bob \"review ready\") adds a peer message without starting a turn or requiring approval. (message-inbox 'bob 0) returns (id sender text) entries after cursor 0. Evaluation is serialized: read once and return; wait OUTSIDE evaluate so peers can write. Never sleep or poll in a Scheme loop. Retains the latest 128 messages across recipients, 4096 characters each. Sender names are cooperative labels, not authenticated identities. Messages do not wake an idle agent; to be woken, run `weft wait --workspace NAME CURSOR` as a background shell command. To learn when a peer finishes a turn, use watch! on the trusted endpoint (workspace-help 'watch); Claude Code sessions may instead message each other natively. Use saved-set!/saved-ref for shared structured data and zone-set!/zone-ref for visible results.")
@@ -156,7 +162,62 @@
           (error "Zone limit reached"))
         (set-workspace-zones! workspace
           (acons name (list type (copy-data value)) (alist-delete name (workspace-zones workspace))))
-        (checkpoint! workspace) name))
+        (checkpoint! workspace)
+        (when (memq type '(text metric table))
+          (mirror-stage! 'publish (symbol->string name) type value 'shared))
+        name))
+    (define (mirror-stage! op . args)
+      (catch #t
+        (lambda ()
+          (apply stage-call
+                 (if (workspace-isolated? workspace)
+                     (if (eq? op 'publish) 'legacy-publish 'legacy-remove)
+                     op)
+                 args))
+        (lambda _ #f)))
+    (define (stage-call op . args)
+      (let ((actor (agent-actor (or (workspace-actor workspace) "agent:local"))))
+        (if (workspace-isolated? workspace)
+            (begin
+              (unless (and (data? args) (< (length (workspace-stage-ops workspace)) 64))
+                (error "Invalid stage operation or per-call limit of 64 reached"))
+              (set-workspace-stage-ops! workspace
+                (append (workspace-stage-ops workspace) (list (cons op (copy-data args)))))
+              'queued)
+            (let ((reply (apply stage-store-dispatch! (workspace-stage workspace) actor op args)))
+              (if (assoc-ref reply "ok")
+                  (assoc-ref reply "value")
+                  (error (format #f "stage ~a: ~a" (assoc-ref reply "code") (assoc-ref reply "message"))))))))
+    (define (stage-view)
+      (if (workspace-isolated? workspace)
+          (or (workspace-mirror workspace) (error "Stage state is not yet available; retry after the host synchronizes"))
+          (stage-store-snapshot (workspace-stage workspace))))
+    (bind '%stage-mirror!
+      (lambda (snapshot)
+        (unless (and (data? snapshot) (workspace-isolated? workspace)) (error "Invalid stage mirror"))
+        (set-workspace-mirror! workspace (copy-data snapshot)) #t))
+    (bind 'stage-kinds stage-kinds)
+    (bind 'stage-snapshot stage-view)
+    (bind 'stage-control (lambda () (assoc-ref (stage-view) "control")))
+    (bind 'stage-look
+      (lambda (id)
+        (let ((name (if (symbol? id) (symbol->string id) id)))
+          (find (lambda (z) (equal? name (assoc-ref z "id"))) (vector->list (assoc-ref (stage-view) "zones"))))))
+    (bind 'stage-decision
+      (lambda (id)
+        (let ((name (if (symbol? id) (symbol->string id) id)))
+          (find (lambda (d) (equal? name (assoc-ref d "id"))) (vector->list (assoc-ref (stage-view) "decisions"))))))
+    (bind 'stage-publish!
+      (lambda* (id kind data #:key access) (if access (stage-call 'publish id kind data access) (stage-call 'publish id kind data))))
+    (bind 'stage-remove! (lambda (id) (stage-call 'remove id)))
+    (bind 'stage-acquire! (lambda () (stage-call 'acquire)))
+    (bind 'stage-release! (lambda () (stage-call 'release)))
+    (bind 'stage-layout! (lambda (epoch entries) (stage-call 'layout epoch entries)))
+    (bind 'stage-connect! (lambda (epoch route from-zone from-port to-zone to-port)
+                            (stage-call 'connect epoch route from-zone from-port to-zone to-port)))
+    (bind 'stage-disconnect! (lambda (epoch route) (stage-call 'disconnect epoch route)))
+    (bind 'stage-ask! (lambda* (id question #:optional (options '())) (stage-call 'ask id question options)))
+    (bind 'stage-cancel! (lambda (id) (stage-call 'cancel id)))
     (bind 'zone-list (lambda () (copy-data (workspace-zones workspace))))
     (bind 'zone-ref
       (lambda* (name #:optional (fallback #f))
@@ -165,7 +226,9 @@
     (bind 'zone-remove!
       (lambda (name)
         (set-workspace-zones! workspace (alist-delete name (workspace-zones workspace)))
-        (checkpoint! workspace) #t))
+        (checkpoint! workspace)
+        (when (symbol? name) (mirror-stage! 'remove (symbol->string name)))
+        #t))
     (define (messages)
       (if (assq '%weft-messages (workspace-saved workspace))
           ((module-ref module 'saved-ref) '%weft-messages) '()))
@@ -259,9 +322,12 @@
          (generation (format #f "~a-~a" (getpid) (gettimeofday)))
          (manager (make-job-manager))
          (orchestration (make-orchestration manager module #:checkpoint (lambda () (checkpoint! workspace))))
+         (stage (begin
+                  (when (and state-file (not isolated?)) (read-state state-file))
+                  (and (not isolated?) (make-stage-store state-file))))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence?)))
+                                     external-persistence? stage #f '() #f)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -313,6 +379,7 @@
 (define (workspace-close workspace)
   "Stop managed jobs and release their resources."
   (checkpoint! workspace)
+  (when (workspace-stage workspace) (stage-store-close! (workspace-stage workspace)))
   (orchestration-close! (workspace-orchestration workspace))
   (jobs-close (workspace-jobs workspace))
   (when (workspace-path workspace)
@@ -376,7 +443,7 @@
          (lambda () 'allocation-limit))))
    (lambda () 'timeout)))
 
-(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000))
+(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) actor)
   "Evaluate CODE and return bounded Scheme result and output fields."
   (unless (and (string? code)
                (<= (string-length code) 131072)
@@ -387,7 +454,12 @@
   (let-values (((output output-text output-truncated?) (bounded-output limit))
                ((result-port result-text result-truncated?) (bounded-output limit)))
     (set-workspace-effects! workspace '())
-    (let ((status (evaluate-with-ports workspace code seconds output result-port)))
+    (set-workspace-stage-ops! workspace '())
+    (set-workspace-actor! workspace actor)
+    (let ((status (dynamic-wind
+                    (lambda () #t)
+                    (lambda () (evaluate-with-ports workspace code seconds output result-port))
+                    (lambda () (set-workspace-actor! workspace #f)))))
       (force-output output)
       (force-output result-port)
       (checkpoint! workspace)
@@ -400,4 +472,5 @@
               `((saved . ,(encode-data (workspace-saved workspace)))
                 (zones . ,(encode-data (workspace-zones workspace)))
                 (advice . ,(encode-data (vector-ref (workspace-advice workspace) 0)))
-                (effects . ,(encode-data (workspace-effects workspace)))) '())))))
+                (effects . ,(encode-data (workspace-effects workspace)))
+                (stage-ops . ,(encode-data (workspace-stage-ops workspace)))) '())))))

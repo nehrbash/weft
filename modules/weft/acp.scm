@@ -14,7 +14,7 @@
   #:export (make-acp-broker acp-dispatch acp-close failure-message))
 
 (define-record-type <broker>
-  (%broker lock path temporary owner generation profiles sessions clients operations closed)
+  (%broker lock path temporary owner generation profiles sessions clients operations closed credentials)
   broker?
   (lock broker-lock)
   (path broker-path)
@@ -25,7 +25,8 @@
   (sessions broker-sessions set-broker-sessions!)
   (clients broker-clients set-broker-clients!)
   (operations broker-operations set-broker-operations!)
-  (closed broker-closed? set-broker-closed!))
+  (closed broker-closed? set-broker-closed!)
+  (credentials broker-credentials set-broker-credentials!))
 
 (define-record-type <profile>
   (%profile definition state init waiters outgoing pending permissions next thread pid)
@@ -177,13 +178,92 @@
   (or (find (lambda (c) (equal? token (client-token c))) (broker-clients broker))
       (error "Unknown or expired attachment; reopen and load the saved session")))
 
+(define participant-variable "WEFT_PARTICIPANT_CREDENTIAL")
+
+(define (credential-id credential)
+  (substring (bytevector->base16-string (sha256 (string->utf8 credential))) 0 16))
+(define (credential=? a b)
+  (let ((x (string->utf8 a)) (y (string->utf8 b)))
+    (and (= (bytevector-length x) (bytevector-length y))
+         (zero? (fold (lambda (i acc) (logior acc (logxor (bytevector-u8-ref x i) (bytevector-u8-ref y i))))
+                      0 (iota (bytevector-length x)))))))
+(define (revoke-credentials! broker keep?)
+  (set-broker-credentials! broker (filter (lambda (entry) (keep? (cdr entry))) (broker-credentials broker))))
+(define (mint-credential! broker session)
+  (revoke-credentials! broker (lambda (s) (not (eq? s session))))
+  (let ((credential (string-append (identity) (identity))))
+    (set-broker-credentials! broker (acons credential session (broker-credentials broker)))
+    credential))
+(define (weft-connection? server)
+  (and (list? server) (string? (j server "command"))
+       (equal? "weft" (basename (j server "command")))
+       (vector? (j server "args"))
+       (any (lambda (arg) (member arg '("connect" "connect-workspace"))) (vector->list (j server "args")))))
+(define canonical-server "weft-workspace")
+
+(define (weft-executable)
+  "The deployed weft wrapper beside the running program, or WEFT_EXECUTABLE; never a PATH lookup."
+  (let ((candidate (or (getenv "WEFT_EXECUTABLE")
+                       (let ((program (car (program-arguments))))
+                         (and (string-prefix? "/" program) (string-append (dirname program) "/weft"))))))
+    (and candidate (string-prefix? "/" candidate) (access? candidate X_OK)
+         (not (file-is-directory? candidate)) candidate)))
+
+(define (with-environment server entries)
+  (put server "env"
+       (list->vector
+        (append entries
+                (filter (lambda (entry) (not (member (j entry "name") (map (lambda (e) (j e "name")) entries))))
+                        (vector->list (or (j server "env") #())))))))
+
+(define (canonical-entry? server)
+  (and (list? server)
+       (or (equal? canonical-server (j server "name"))
+           (and (weft-connection? server)
+                (member "connect-workspace" (vector->list (j server "args")))))))
+
+(define (session-servers broker profile credential)
+  "Profile MCP servers plus the canonical workspace connection carrying CREDENTIAL."
+  (let* ((configured (vector->list (j (profile-definition profile) "mcpServers")))
+         (executable (weft-executable))
+         (credential-env `((("name" . ,participant-variable) ("value" . ,credential))))
+         (scope-env `((("name" . "WEFT_WORKSPACE_OWNER") ("value" . ,(broker-owner broker)))
+                      ,@(if (getenv "XDG_RUNTIME_DIR")
+                            `((("name" . "XDG_RUNTIME_DIR") ("value" . ,(getenv "XDG_RUNTIME_DIR"))))
+                            '()))))
+    (list->vector
+     (append
+      (map (lambda (server)
+             (if (weft-connection? server) (with-environment server credential-env) server))
+           (remove canonical-entry? configured))
+      (if executable
+          `((("name" . ,canonical-server) ("command" . ,executable)
+             ("args" . #("connect-workspace"))
+             ("env" . ,(list->vector (append credential-env scope-env)))))
+          '())))))
+
+(define (verify-participant broker credential)
+  (let ((entry (and (string? credential) (<= (string-length credential) 128)
+                    (find (lambda (entry) (credential=? credential (car entry)))
+                          (broker-credentials broker)))))
+    (let ((session (and entry (cdr entry))))
+      (unless (and session (session-loaded? session) (session-owner session)
+                   (memq (profile-state (session-profile session)) '(ready starting))
+                   (memq session (broker-sessions broker)))
+        (error "Invalid participant credential"))
+      `(("participant" . ,(session-owner session))
+        ("sessionId" . ,(session-id session))
+        ("provider" . ,(profile-provider (session-profile session)))
+        ("credentialId" . ,(credential-id credential))
+        ("owner" . ,(broker-owner broker))))))
+
 (define (make-acp-broker state-file)
   "Restore hosted session identities without executing interrupted work."
   (let* ((path (or state-file (string-append (mkdtemp "/tmp/weft-broker-XXXXXX") "/state.db")))
          (saved (read-broker-state path))
          (broker (%broker (make-mutex) path (not state-file)
                           (or (and saved (assq-ref saved 'owner)) (identity))
-                          (identity) '() '() '() '() #f)))
+                          (identity) '() '() '() '() #f '())))
     (when saved
       (unless (equal? 1 (assq-ref saved 'version)) (error "Unsupported ACP snapshot"))
       (set-broker-profiles! broker (map profile-from (assq-ref saved 'profiles)))
@@ -487,6 +567,7 @@
 
 (define (fail-profile! broker profile)
   (set-profile-state! profile 'failed)
+  (revoke-credentials! broker (lambda (s) (not (eq? profile (session-profile s)))))
   (set-profile-init! profile #f)
   (for-each (lambda (waiter)
               (reject! broker (car waiter) (cadr waiter) "Provider connection failed" (caddr waiter)
@@ -640,7 +721,7 @@
             (put message "params"
                  `(("sessionId" . ,(session-provider session))
                    ("cwd" . ,(j (profile-definition profile) "cwd"))
-                   ("mcpServers" . ,(j (profile-definition profile) "mcpServers"))))
+                   ("mcpServers" . ,(session-servers broker profile (mint-credential! broker session)))))
             operation session)))))
 
 (define (new-session! broker client message operation)
@@ -658,7 +739,7 @@
     (forward! profile client
       (put message "params"
            (put (put (or params '()) "cwd" (j (profile-definition profile) "cwd"))
-                "mcpServers" (j (profile-definition profile) "mcpServers"))) operation session)))
+                "mcpServers" (session-servers broker profile (mint-credential! broker session)))) operation session)))
 
 (define (client-response! broker client message operation)
   (let* ((id (j message "id")) (profile (client-profile client))
@@ -823,6 +904,7 @@
     (expire! broker)
     (let ((op (j request "op")))
       (cond
+        ((equal? op "participant") (verify-participant broker (j request "credential")))
         ((equal? op "claims")
          `(("claims" . ,(list->vector (claims-list (broker-path broker))))))
         ((equal? op "claim")
@@ -869,6 +951,7 @@
                      (pair? (session-clients broker session)))
              (error "Session is busy or attached; close its views before forgetting it"))
            (set-broker-sessions! broker (delq session (broker-sessions broker)))
+           (revoke-credentials! broker (lambda (s) (not (eq? s session))))
            (when (and (string-prefix? "emacs-" (j (profile-definition profile) "name"))
                       (not (eq? 'starting (profile-state profile)))
                       (not (any (lambda (s) (eq? profile (session-profile s))) (broker-sessions broker)))
@@ -937,7 +1020,7 @@
 
 (define (acp-close broker)
   "Stop owned provider processes without discarding saved conversation IDs."
-  (with-mutex (broker-lock broker) (set-broker-closed! broker #t))
+  (with-mutex (broker-lock broker) (set-broker-closed! broker #t) (set-broker-credentials! broker '()))
   (for-each (lambda (profile)
               (when (profile-pid profile)
                 (false-if-exception (kill (profile-pid profile) SIGTERM))))
