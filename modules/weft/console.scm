@@ -108,7 +108,9 @@ Paths and unknown fields are refused so a report can never make the host read a 
      (let ((op (assoc-ref '(("take" . "take-control") ("release" . "release")
                             ("lock" . "lock") ("unlock" . "unlock")) (named "op"))))
        (unless op (failure "bad-args" "control op must be take, release, lock or unlock"))
-       (list op)))
+       (if (equal? op "release")
+           (cons op (required params "epoch"))
+           (list op))))
     ((equal? method "answer") (cons "answer" (required params "id" "answer")))
     ((equal? method "decide")
      (match (required params "generation" "id" "expected" "decision")
@@ -181,7 +183,8 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
       (let ((payload (assoc-ref value "value")))
         (if (equal? method "snapshot")
             payload
-            `(("value" . ,payload) ("revision" . ,(or (assoc-ref value "revision") 'null)))))
+            `(("value" . ,payload) ("revision" . ,(or (assoc-ref value "revision") 'null))
+              ("epoch" . ,(or (assoc-ref value "epoch") 'null)))))
       (failure (or (assoc-ref value "code") "domain-error") (or (assoc-ref value "message") "refused"))))
 
 (define* (serve-stage-bridge #:key call (sessions (lambda () '()))
@@ -191,7 +194,10 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
 CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified hosted sessions."
   (let ((connection (format #f "conn-~a-~a-~a" (getpid) (car (gettimeofday))
                             (random 1000000000 (random-state-from-platform))))
-        (baseline #f) (workspace #f) (last-sync #f) (broker-state "unknown") (took-control? #f))
+        (baseline #f) (workspace #f) (last-sync #f) (broker-state "unknown")
+        ;; The lease this connection last obtained, kept apart from the baseline so a
+        ;; stale reply cannot forget a lease that release-on-exit must still hand back.
+        (held #f))
     (define (reply id value)
       (let* ((text (scm->json-string (cons (cons "id" id) value) #:unicode #t))
              (frame (if (< (utf8-length text) max-stage-frame)
@@ -269,14 +275,18 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
                            (apply domain operation)
                            (apply domain "stage-expect" (assoc-ref params "generation") operation)))
                 (value (dispatch-result method reply)))
-           (when (equal? method "control")
-             (set! took-control? (equal? "take" (assoc-ref params "op"))))
+           (cond ((member method '("layout" "route"))
+                  (set! held (cons (assoc-ref params "generation") (assoc-ref value "epoch"))))
+                 ((and (equal? method "control") (equal? "take" (assoc-ref params "op")))
+                  (set! held (cons (assoc-ref params "generation") (assoc-ref value "value"))))
+                 ((and (equal? method "control") (equal? "release" (assoc-ref params "op")))
+                  (set! held #f)))
            value))))
     (define (release-on-exit!)
-      (when (and took-control? baseline)
+      (when (and held (integer? (cdr held)))
         (catch #t
           (lambda ()
-            (let ((reply (domain "stage-expect" baseline "release")))
+            (let ((reply (domain "stage-expect" (car held) "release" (cdr held))))
               (unless (assoc-ref reply "ok")
                 (format (current-error-port) "weft stage-bridge: control release refused: ~a~%"
                         (assoc-ref reply "code")))))

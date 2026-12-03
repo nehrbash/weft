@@ -66,6 +66,19 @@
                            (_ #f)))
          (else #f))))
 
+;; Absent means the legacy CLI; a malformed value is refused rather than collapsed into it.
+(define (owner-connection request)
+  (let ((entry (assoc "connection" request)))
+    (cond ((not entry) #f)
+          ((let ((value (cdr entry)))
+             (and (string? value) (<= 1 (string-length value) 128)
+                  (string-every (lambda (c) (and (< (char->integer c) 128)
+                                                 (or (char-alphabetic? c) (char-numeric? c)
+                                                     (memv c '(#\. #\_ #\: #\-)))))
+                                value)))
+           (cdr entry))
+          (else (error "Invalid owner connection identity")))))
+
 (define (owner-request socket token operation . arguments)
   "Submit an authenticated owner operation over the local workspace transport."
   (remote-evaluate socket
@@ -350,8 +363,9 @@
                         (lambda () (json-string->scm text))))
              (provided (assoc-ref request "token")))
         (unless (and (string? provided) (equal? provided token)) (error "Owner authentication failed"))
-        (let ((operation (string->symbol (assoc-ref request "operation")))
-              (arguments (decode-data (assoc-ref request "arguments"))))
+        (let* ((operation (string->symbol (assoc-ref request "operation")))
+               (arguments (decode-data (assoc-ref request "arguments")))
+               (driver (owner-actor (owner-connection request))))
          (when (and allowed (not (memq operation allowed)))
            (error "Operation is not served on the console socket"))
          (case operation
@@ -359,12 +373,12 @@
            ((stage)
             (match arguments
               (((? symbol? op) . rest)
-               (json-result (apply stage-store-dispatch! stage (owner-actor) op rest)))
+               (json-result (apply stage-store-dispatch! stage driver op rest)))
               (_ (error "Expected a stage operation"))))
            ((stage-expect)
             (match arguments
               (((? string? expected) (? symbol? op) . rest)
-               (json-result (apply stage-store-dispatch-expect! stage expected (owner-actor) op rest)))
+               (json-result (apply stage-store-dispatch-expect! stage expected driver op rest)))
               (_ (error "Expected a stage generation and operation"))))
            ((stage-look)
             (match arguments

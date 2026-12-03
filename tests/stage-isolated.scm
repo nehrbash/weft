@@ -87,6 +87,31 @@
       (assq-ref (evaluate "(stage-store-dispatch! #f #f 'lock)") 'status))
     (test-equal "sandbox has no owner constructor" 'error
       (assq-ref (evaluate "(owner-actor)") 'status))
+    (test-assert "a symbol-named zone is removed by the same symbol"
+      (begin (evaluate "(stage-publish! 'sym 'text \"x\")")
+             (and (zone-of (snapshot) "sym")
+                  (eq? 'ok (assq-ref (evaluate "(stage-remove! 'sym)") 'status))
+                  (not (zone-of (snapshot) "sym")))))
+    (test-assert "the composite snapshot keeps the raw stage revision"
+      (let ((snap (snapshot)))
+        (and (integer? (assoc-ref snap "stageRevision"))
+             (>= (assoc-ref snap "revision") (assoc-ref snap "stageRevision")))))
+    (let ((envelope (lambda (connection operation . arguments)
+                      (remote-evaluate socket-path
+                        (string-append "WEFT-OWNER "
+                          (scm->json-string `((token . ,token) (operation . ,operation)
+                                              (arguments . ,(encode-data arguments))
+                                              (connection . ,connection))))))))
+      (test-equal "a malformed owner connection is refused" 'error
+        (assq-ref (envelope "bad conn" "stage" 'take-control) 'status))
+      (test-assert "a bridge connection becomes the driving connection"
+        (begin (envelope "conn-it-1" "stage" 'take-control)
+               (equal? "conn-it-1" (assoc-ref (assoc-ref (snapshot) "control") "connection"))))
+      (test-equal "another connection cannot release it" "not-driver"
+        (assoc-ref (json-string->scm (assq-ref (envelope "conn-it-2" "stage" 'release
+                                                          (assoc-ref (assoc-ref (snapshot) "control") "epoch"))
+                                               'value))
+                   "code")))
     (let* ((snap (snapshot)) (generation (assoc-ref snap "generation"))
            (revision (assoc-ref (zone-of snap "f") "revision")))
       (test-assert "owner channel answers the form"

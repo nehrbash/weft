@@ -44,19 +44,29 @@ Request `{"id":…, "method":…, "params":{…}}`. Reply
 | `act` | `generation zone revision port value` | `input` |
 | `layout` | `generation epoch layout:[{zone,x,y,width,height}]` | `layout EPOCH ((zone x y w h)…)` |
 | `route` | `generation epoch op:add\|remove route [from to]` | `connect` / `disconnect` |
-| `control` | `generation op:take\|release\|lock\|unlock` | `take-control` `release` `lock` `unlock` |
+| `control` | `generation op:take\|release\|lock\|unlock`, `epoch` (release only, required) | `take-control` / `release EPOCH` / `lock` / `unlock` |
 | `answer` | `generation id answer` | `answer` |
 | `decide` | `generation id expected decision` | owner `decide-generation` (exact-content effect approval) |
 | `renderer-report` | `generation zone revision state status summary errors inspection?` | `render-report VIEWER ZONE REV STATE STATUS SUMMARY ERRORS [ARTIFACT]` |
 
 Mutating methods are `act layout route control answer decide renderer-report`.
 Results: `snapshot`/`wait` return the snapshot object; others return
-`{value, revision}`. Domain refusals keep the domain's code (`stale-generation`,
-`stale-revision`, `stale-epoch`, `locked`, `not-driver`, …).
+`{value, revision, epoch}`, where `revision` is the raw stage revision and
+`epoch` the driver epoch after the operation. Domain refusals keep the domain's
+code (`stale-generation`, `stale-revision`, `stale-epoch`, `driver-held`,
+`locked`, `not-driver`, …).
 
-Snapshots contain `{protocol, generation, revision, workspace, zones, layout,
-routes, control:{locked,driver,epoch}, participants, decisions, effects}`.
-The revision includes effect changes; `workspace` fences effect decisions.
+Effect decisions return null for `revision` and `epoch`; refresh the snapshot
+to observe their outcome.
+
+Snapshots contain `{protocol, generation, revision, stageRevision, workspace,
+zones, layout, routes, control:{locked,driver,connection,epoch}, participants,
+decisions, effects}`. `revision` is the wait cursor and includes effect
+changes; `stageRevision` is the raw stage revision, comparable with a result's
+`revision`. `workspace` fences effect decisions. `control.connection` is the
+owner connection holding the driver lease, `"cli"` for owner requests without a
+bridge, or null when an agent or nobody drives; compare it with `hello`'s
+`connection` to tell this console from another.
 
 ## Fencing
 
@@ -72,11 +82,30 @@ viewer re-snapshots: stale actions are never replayed. The domain additionally
 checks zone revisions and the driver epoch. `decide` uses the existing
 `decide-generation` owner op with the snapshot's `workspace` generation.
 
-On EOF the bridge releases an owner takeover it made (`stage-expect GEN release`);
-a deliberate `lock` stays. A killed bridge leaves the takeover to the domain's
-lease expiry. The bridge never joins participants (the host auto-joins verified contexts, and a re-join
-revokes the driver's lease); `provenance` on `snapshot` lists agent participants with `verified:false`
-and the broker's reachability.
+## Driving lease
+
+Only `layout` and `route` drive. Each carries the observed `epoch`; the host
+refuses `driver-held` when another owner connection holds the lease, then
+`stale-epoch` unless the epoch is current. With an agent or nobody driving, an
+accepted command takes the lease for this connection (epoch + 1) and applies
+the change atomically; from the holder it renews the lease without changing
+the epoch. Use the returned `epoch` for the next command. `control take` is
+unconditional owner priority: it preempts any driver and returns the new epoch.
+Refused commands are never replayed; drop the optimistic change, re-snapshot and
+offer Take. `act`, `answer`, `decide` and `renderer-report` never drive and never
+change the lease. `lock` fences agents only; neither `lock` nor `unlock` revokes
+an owner lease. The owner lease expires 60 s after its last take or accepted
+driving command; polling does not renew it. A restart revokes every lease.
+
+`control release` releases only when this connection holds the lease at that
+epoch. On EOF the bridge sends `stage-expect GEN release EPOCH` for the lease it
+last obtained (from `take` or an accepted `layout`/`route`), so closing one
+console never releases another's lease or a newer one; a refusal there is
+harmless. A killed bridge leaves the lease to expiry.
+
+The bridge never joins participants (the host auto-joins verified contexts, and
+a re-join revokes the driver's lease); `provenance` on `snapshot` lists agent
+participants with `verified:false` and the broker's reachability.
 
 ## Render reports and look
 
@@ -127,8 +156,10 @@ request is not queued behind a running agent evaluation. The console evaluator
 must not sync the worker. Console effect approvals persist the atomic
 pending-to-executing transition, then run the connector on a background thread.
 An interrupted execution is never replayed. `weft stage-bridge` prefers that socket when present. Owner
-envelopes carry a bridge-generated `connection` field next to the token; it is
-host context on the authenticated channel, usable to attribute render reports.
+envelopes carry a bridge-generated `connection` field next to the token. It scopes the
+driver lease and names render-report viewers; it is never authority. Absent
+means the legacy identity `"cli"`; a value other than 1–128 characters of
+`[A-Za-z0-9._:-]` is refused with `Invalid owner connection identity`.
 
 Trust limit: any process running as the host user can open the owner socket or
 read the owner token file, exactly as with `weft owner`; the isolated agents cannot.
@@ -137,7 +168,7 @@ read the owner token file, exactly as with `weft owner`; the isolated agents can
 
 Owner operations in `isolated.scm`, token-gated like `decide`: `stage (OP . ARGS)`,
 `stage-snapshot`, `stage-look [ZONE]`, `stage-expect (GENERATION OP . ARGS)`, and `#:console-evaluator` for the independent listener.
-`value` is JSON text: the dispatch alist `{"ok":true,"value":…,"revision":n}` or
+`value` is JSON text: the dispatch alist `{"ok":true,"value":…,"revision":n,"epoch":e}` or
 `{"ok":false,"code":…,"message":…}`. A thrown `(error "code: message")` is mapped
 to a code.
 

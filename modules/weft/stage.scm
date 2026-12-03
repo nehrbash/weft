@@ -10,7 +10,7 @@
   #:use-module (gcrypt hash)
   #:use-module (gcrypt base16)
   #:use-module (rnrs bytevectors)
-  #:export (make-actor actor? actor-id actor-kind owner-actor agent-actor
+  #:export (make-actor actor? actor-id actor-kind actor-connection owner-actor agent-actor
             make-stage-store stage-store-dispatch! stage-store-snapshot
             stage-store-look stage-store-close! stage-store-mirror
             stage-protocol stage-kinds stage-clock stage-lease-seconds stage-owner-lease-seconds
@@ -27,15 +27,18 @@
 (define owner-id "owner")
 
 ;; Only trusted host code constructs actors; the sandbox module never binds these.
-(define-record-type <actor> (make-actor id kind) actor?
-  (id actor-id) (kind actor-kind))
-(define (owner-actor) (make-actor owner-id 'owner))
-(define (agent-actor id) (make-actor id 'agent))
+;; An owner's connection scopes only its driver lease, not its authority.
+(define-record-type <actor> (%make-actor id kind connection) actor?
+  (id actor-id) (kind actor-kind) (connection actor-connection))
+(define* (make-actor id kind #:optional connection) (%make-actor id kind connection))
+(define cli-connection "cli")
+(define* (owner-actor #:optional connection) (%make-actor owner-id 'owner (or connection cli-connection)))
+(define (agent-actor id) (%make-actor id 'agent #f))
 (define (owner? actor) (eq? 'owner (actor-kind actor)))
 
 (define-record-type <stage>
   (make-stage generation revision zones layout routes locked driver epoch
-              lease-expires participants decisions renders render-seq)
+              lease-expires participants decisions renders render-seq holder)
   stage?
   (generation stage-generation)
   (revision stage-revision)
@@ -49,7 +52,9 @@
   (participants stage-participants)
   (decisions stage-decisions)
   (renders stage-renders)
-  (render-seq stage-render-seq))
+  (render-seq stage-render-seq)
+  ;; In memory only, so a restart revokes every owner lease.
+  (holder stage-holder))
 
 (define (stage-with stage . changes)
   (let loop ((rest changes)
@@ -57,12 +62,12 @@
                            (stage-layout stage) (stage-routes stage) (stage-locked stage)
                            (stage-driver stage) (stage-epoch stage) (stage-lease-expires stage)
                            (stage-participants stage) (stage-decisions stage) (stage-renders stage)
-                           (stage-render-seq stage))))
+                           (stage-render-seq stage) (stage-holder stage))))
     (if (null? rest)
         (apply make-stage fields)
         (let ((index (list-index (lambda (k) (eq? k (car rest)))
                                  '(generation revision zones layout routes locked driver epoch
-                                   lease-expires participants decisions renders render-seq))))
+                                   lease-expires participants decisions renders render-seq holder))))
           (loop (cddr rest)
                 (append (take fields index) (list (cadr rest)) (drop fields (+ index 1))))))))
 
@@ -72,7 +77,7 @@
 
 (define (fresh-stage)
   (make-stage (new-generation) 0 '() '() '() #t #f 0 #f
-              (list (make-participant owner-id 'owner #f "owner" #f)) '() '() 0))
+              (list (make-participant owner-id 'owner #f "owner" #f)) '() '() 0 #f))
 
 (define (make-participant id kind session origin retired)
   `((id . ,id) (kind . ,kind) (session . ,session) (origin . ,origin) (retired . ,retired)))
@@ -92,6 +97,8 @@
 (define (->name x what)
   (cond ((string? x) x) ((symbol? x) (symbol->string x))
         (else (fail 'invalid-data "~a must be a string or symbol" what))))
+
+(define (reference x) (if (symbol? x) (symbol->string x) x))
 
 (define (->items x what)
   (cond ((vector? x) (vector->list x)) ((list? x) x)
@@ -408,7 +415,7 @@
 
 (define (expire stage)
   (if (and (stage-driver stage) (stage-lease-expires stage) (>= (now) (stage-lease-expires stage)))
-      (stage-with stage 'driver #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f
+      (stage-with stage 'driver #f 'holder #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f
                         'revision (+ 1 (stage-revision stage)))
       stage))
 
@@ -425,14 +432,21 @@
            (append (stage-participants stage)
                    (list (make-participant (identifier (actor-id actor) "participant id") 'agent #f "unverified" #f)))))))
 
-(define (fence-owner stage actor)
-  "An owner interaction makes the owner the driver, fencing any agent lease, and renews the owner's own lease."
+(define (owner-holder stage)
+  (and (equal? owner-id (stage-driver stage)) (stage-holder stage)))
+
+(define (drive stage actor epoch)
+  "STAGE with ACTOR driving one layout or route change; the epoch is checked before any lease change."
   (if (owner? actor)
-      (let ((expires (+ (now) (stage-owner-lease-seconds))))
-        (if (equal? owner-id (stage-driver stage))
-            (stage-with stage 'lease-expires expires)
-            (stage-with stage 'driver owner-id 'epoch (+ 1 (stage-epoch stage)) 'lease-expires expires)))
-      stage))
+      (let ((holder (owner-holder stage)) (expires (+ (now) (stage-owner-lease-seconds))))
+        (cond ((and holder (not (equal? holder (actor-connection actor))))
+               (fail 'driver-held "another owner console drives the stage; take control"))
+              ((not (equal? epoch (stage-epoch stage)))
+               (fail 'stale-epoch "lease epoch ~a is stale; current epoch is ~a" epoch (stage-epoch stage)))
+              (holder (stage-with stage 'lease-expires expires))
+              (else (stage-with stage 'driver owner-id 'holder (actor-connection actor)
+                                'epoch (+ 1 epoch) 'lease-expires expires))))
+      (begin (require-control stage actor epoch) stage)))
 
 (define (require-owner actor what)
   (unless (owner? actor) (fail 'forbidden "~a requires the owner channel" what)))
@@ -492,7 +506,7 @@
               (assq-ref zone 'revision)))))
 
 (define (op-remove stage actor id)
-  (let ((zone (require-zone stage id)))
+  (let* ((id (reference id)) (zone (require-zone stage id)))
     (unless (can-write-zone? actor zone) (fail 'forbidden "zone ~a belongs to ~a" id (assq-ref zone 'participant)))
     (values (bump stage
               'zones (remove (lambda (z) (equal? id (assq-ref z 'id))) (stage-zones stage))
@@ -546,7 +560,8 @@
                       (list `((id . ,id) (from . ,(list from-zone from-port)) (to . ,(list to-zone to-port)) (last . #f)))))
             id)))
 
-(define (op-disconnect stage actor epoch id)
+(define (op-disconnect stage actor epoch route)
+  (define id (reference route))
   (require-control stage actor epoch)
   (unless (find (lambda (r) (equal? id (assq-ref r 'id))) (stage-routes stage))
     (fail 'unknown-route "no route named ~a" id))
@@ -566,27 +581,41 @@
              (values (bump stage 'driver (actor-id actor) 'epoch epoch 'lease-expires (+ (now) (stage-lease-seconds)))
                      epoch))))))
 
-(define (op-release stage actor)
-  (unless (equal? (stage-driver stage) (actor-id actor))
-    (fail 'not-driver "~a does not hold the driver lease" (actor-id actor)))
-  (values (bump stage 'driver #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f) #t))
+(define* (op-release stage actor #:optional (epoch #f))
+  "Release only the caller's own lease; an owner connection must also present the lease epoch."
+  (if (owner? actor)
+      (begin
+        (unless (equal? (owner-holder stage) (actor-connection actor))
+          (fail 'not-driver "this owner connection does not hold the driver lease"))
+        (unless (equal? epoch (stage-epoch stage))
+          (fail 'stale-epoch "lease epoch ~a is stale; current epoch is ~a" epoch (stage-epoch stage))))
+      (begin
+        (unless (equal? (stage-driver stage) (actor-id actor))
+          (fail 'not-driver "~a does not hold the driver lease" (actor-id actor)))
+        (when (and epoch (not (equal? epoch (stage-epoch stage))))
+          (fail 'stale-epoch "lease epoch ~a is stale; current epoch is ~a" epoch (stage-epoch stage)))))
+  (values (bump stage 'driver #f 'holder #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f) #t))
 
 (define (op-take-control stage actor)
   (require-owner actor "take-control")
-  (values (bump stage 'driver owner-id 'epoch (+ 1 (stage-epoch stage))
+  (values (bump stage 'driver owner-id 'holder (actor-connection actor) 'epoch (+ 1 (stage-epoch stage))
                 'lease-expires (+ (now) (stage-owner-lease-seconds)))
           (+ 1 (stage-epoch stage))))
 
+(define (agent-driving? stage)
+  (and (stage-driver stage) (not (equal? owner-id (stage-driver stage)))))
+
 (define (op-lock stage actor)
+  "Lock agent acquisition, fencing an agent driver; an owner console's lease is untouched."
   (require-owner actor "lock")
-  (values (bump stage 'locked #t 'driver #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f) #t))
+  (values (if (agent-driving? stage)
+              (bump stage 'locked #t 'driver #f 'holder #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f)
+              (bump stage 'locked #t))
+          #t))
 
 (define (op-unlock stage actor)
   (require-owner actor "unlock")
-  (values (bump stage 'locked #f
-                'driver (if (equal? owner-id (stage-driver stage)) #f (stage-driver stage))
-                'epoch (+ 1 (stage-epoch stage)))
-          #t))
+  (values (bump stage 'locked #f) #t))
 
 (define* (op-join stage actor id session #:optional (origin "workspace"))
   (require-owner actor "join")
@@ -607,7 +636,8 @@
                      (if revoke? (list 'driver #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f) '()))
               id))))
 
-(define (op-leave stage actor id)
+(define (op-leave stage actor participant)
+  (define id (reference participant))
   (require-owner actor "leave")
   (when (equal? id owner-id) (fail 'forbidden "the owner cannot leave"))
   (let ((p (or (participant-ref stage id) (fail 'unknown-participant "no participant named ~a" id)))
@@ -618,7 +648,8 @@
               (if revoke? (list 'driver #f 'epoch (+ 1 (stage-epoch stage)) 'lease-expires #f) '()))
             #t)))
 
-(define (op-readmit stage actor id)
+(define (op-readmit stage actor participant)
+  (define id (reference participant))
   (require-owner actor "readmit")
   (let ((p (or (participant-ref stage id) (fail 'unknown-participant "no participant named ~a" id))))
     (unless (assq-ref p 'retired) (fail 'invalid-data "participant ~a is not retired" id))
@@ -631,7 +662,7 @@
   (require-owner actor "stage input")
   (unless (equal? generation (stage-generation stage))
     (fail 'stale-generation "input is for generation ~a; the stage is now ~a" generation (stage-generation stage)))
-  (let* ((zone (require-zone stage zone-id)))
+  (let* ((zone-id (reference zone-id)) (zone (require-zone stage zone-id)))
     (unless (equal? revision (assq-ref zone 'revision))
       (fail 'stale-revision "zone ~a is at revision ~a, not ~a" zone-id (assq-ref zone 'revision) revision))
     (let* ((out (or (zone-port zone port "out") (fail 'invalid-port "zone ~a has no output port ~a" zone-id port)))
@@ -701,6 +732,7 @@
 (define* (op-render-report stage actor viewer zone-id revision state status summary errors #:optional artifact)
   (require-owner actor "render report")
   (let* ((viewer (identifier viewer "viewer id"))
+         (zone-id (reference zone-id))
          (zone (require-zone stage zone-id)))
     (unless (equal? revision (assq-ref zone 'revision))
       (fail 'stale-revision "render report is for revision ~a; zone ~a is at ~a" revision zone-id (assq-ref zone 'revision)))
@@ -741,7 +773,8 @@
                               (answer . #f) (answered-by . #f)))))
             id)))
 
-(define (op-answer stage actor id answer)
+(define (op-answer stage actor decision-id answer)
+  (define id (reference decision-id))
   (require-owner actor "decision answer")
   (let ((decision (or (find (lambda (d) (equal? id (assq-ref d 'id))) (stage-decisions stage))
                       (fail 'unknown-decision "no decision named ~a" id))))
@@ -757,7 +790,8 @@
                    (stage-decisions stage)))
             #t)))
 
-(define (op-cancel stage actor id)
+(define (op-cancel stage actor decision-id)
+  (define id (reference decision-id))
   (let ((decision (or (find (lambda (d) (equal? id (assq-ref d 'id))) (stage-decisions stage))
                       (fail 'unknown-decision "no decision named ~a" id))))
     (unless (or (owner? actor) (equal? (assq-ref decision 'participant) (actor-id actor)))
@@ -778,18 +812,19 @@
       (('publish id kind data) (op-publish stage actor id kind data #f))
       (('publish id kind data access) (op-publish stage actor id kind data access))
       (('remove id) (op-remove stage actor id))
-      (('layout epoch entries) (op-layout (fence-owner stage actor) actor epoch entries))
-      (('connect epoch id fz fp tz tp) (op-connect (fence-owner stage actor) actor epoch id fz fp tz tp))
-      (('disconnect epoch id) (op-disconnect (fence-owner stage actor) actor epoch id))
+      (('layout epoch entries) (op-layout (drive stage actor epoch) actor epoch entries))
+      (('connect epoch id fz fp tz tp) (op-connect (drive stage actor epoch) actor epoch id fz fp tz tp))
+      (('disconnect epoch id) (op-disconnect (drive stage actor epoch) actor epoch id))
       (('acquire) (op-acquire stage actor))
       (('release) (op-release stage actor))
+      (('release epoch) (op-release stage actor epoch))
       (('take-control) (op-take-control stage actor))
       (('lock) (op-lock stage actor))
       (('unlock) (op-unlock stage actor))
       (('join id session) (op-join stage actor id session))
       (('join id session origin) (op-join stage actor id session origin))
       (('leave id) (op-leave stage actor id))
-      (('input generation zone revision port value) (op-input (fence-owner stage actor) actor generation zone revision port value))
+      (('input generation zone revision port value) (op-input stage actor generation zone revision port value))
       (('report-render zone revision status summary errors)
        (op-render-report stage actor "owner" zone revision "presented" status summary errors))
       (('report-render zone revision status summary errors viewer artifact)
@@ -840,6 +875,7 @@
     `(("protocol" . ,stage-protocol)
       ("generation" . ,(stage-generation stage))
       ("revision" . ,(stage-revision stage))
+      ("stageRevision" . ,(stage-revision stage))
       ("render_seq" . ,(stage-render-seq stage))
       ("zones" . ,(list->vector
                     (map (lambda (z)
@@ -866,6 +902,7 @@
                                 ("last" . ,(or-null (assq-ref r 'last))))))
                           (stage-routes stage))))
       ("control" . (("locked" . ,(stage-locked stage)) ("driver" . ,(or-null (stage-driver stage)))
+                    ("connection" . ,(or-null (owner-holder stage)))
                     ("epoch" . ,(stage-epoch stage))))
       ("participants" . ,(list->vector
                            (map (lambda (p) `(("id" . ,(assq-ref p 'id)) ("kind" . ,(symbol->string (assq-ref p 'kind)))
@@ -1047,7 +1084,9 @@
         prior
         (let* ((m (car meta))
                (epoch (+ (vector-ref m 1) (if fresh? 1 0)))
-               (driver (and (not fresh?) (null->false (vector-ref m 3)))))
+               (driver (and (not fresh?) (null->false (vector-ref m 3))))
+               ;; A lease this process did not grant has no known expiry, so it is dropped.
+               (same-lease? (and driver (equal? driver (stage-driver prior)) (= epoch (stage-epoch prior)))))
           (make-stage (stage-generation prior) (vector-ref m 0)
             (map (lambda (r)
                    `((id . ,(vector-ref r 0)) (kind . ,(vector-ref r 1)) (data . ,(parse (vector-ref r 2)))
@@ -1061,8 +1100,8 @@
                      (to . ,(list (vector-ref r 3) (vector-ref r 4)))
                      (last . ,(and (string? (vector-ref r 5)) (parse (vector-ref r 5))))))
                  (rows 4))
-            (= 1 (vector-ref m 2)) driver epoch
-            (and driver (stage-lease-expires prior))
+            (= 1 (vector-ref m 2)) (and same-lease? driver) epoch
+            (and same-lease? (stage-lease-expires prior))
             (map (lambda (r) `((id . ,(vector-ref r 0)) (kind . ,(string->symbol (vector-ref r 1))) (session . ,(null->false (vector-ref r 2)))
                      (origin . ,(vector-ref r 3)) (retired . ,(= 1 (vector-ref r 4)))))
                  (rows 0))
@@ -1080,7 +1119,8 @@
                                          (source . ,(vector-ref r 10)) (bytes . ,(vector-ref r 11))
                                          (sha256 . ,(vector-ref r 12)))))))
                  (rows 6))
-            0)))))
+            0
+            (and same-lease? (stage-holder prior)))))))
 
 (define-record-type <store>
   (%make-store path stage mutex artifacts bytes) store?
@@ -1178,7 +1218,7 @@ Each open starts a new generation, clears any lease and advances the epoch."
                 (set-store-stage! store after)
                 (set-store-bytes! store (+ (store-bytes store) growth))
                 `(("ok" . #t) ("value" . ,(if (vector? value) value (if (list? value) (list->vector value) value)))
-                  ("revision" . ,(stage-revision after))))))))
+                  ("revision" . ,(stage-revision after)) ("epoch" . ,(stage-epoch after))))))))
       (lambda (key . rest)
         (if (eq? key 'stage-error)
             (stage-error-reply (car rest) (cadr rest))
@@ -1198,9 +1238,9 @@ Each open starts a new generation, clears any lease and advances the epoch."
 (define (stage-store-mirror store)
   (stage-store-snapshot store))
 
-(define (stage-store-look store zone-id)
+(define (stage-store-look store zone)
   "Zone content with every viewer's render report and age, or #f."
-  (let ((snapshot (stage-store-snapshot store)))
+  (let ((snapshot (stage-store-snapshot store)) (zone-id (reference zone)))
     (find (lambda (z) (equal? zone-id (assoc-ref z "id"))) (vector->list (assoc-ref snapshot "zones")))))
 
 (define look-image-limit 4)
@@ -1291,7 +1331,8 @@ Each open starts a new generation, clears any lease and advances the epoch."
   "Read-only look data for agents, or #f for an unknown ZONE-ID. At most four images
 within a 512 KiB decoded budget are attached; the rest carry an \"omitted\" reason.
 Database reads happen outside the store lock and are checked against current state."
-  (let* ((stage (with-mutex (store-mutex store) (store-expire! store) (current store)))
+  (let* ((zone-id (reference zone-id))
+         (stage (with-mutex (store-mutex store) (store-expire! store) (current store)))
          (zones (filter (lambda (z) (or (not zone-id) (equal? zone-id (assq-ref z 'id)))) (stage-zones stage))))
     (and (or (not zone-id) (pair? zones))
          (let* ((chosen (select-look-images stage zones))
