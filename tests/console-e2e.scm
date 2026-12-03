@@ -137,6 +137,8 @@
                 (and hello (equal? "claude:fixture-1" (get hello "participant"))))
               (test-assert "the stage ledger marks that participant verified"
                 (any (lambda (p) (and (equal? "claude:fixture-1" (get p "id")) (get p "verified"))) participants))
+              (test-equal "owner snapshot joins presence from the live broker" "idle"
+                (get (find (lambda (p) (equal? "claude:fixture-1" (get p "id"))) participants) "presence"))
               (test-assert "a forged credential published nothing"
                 (not (find (lambda (z) (equal? "forged" (get z "id"))) zones)))
               (test-assert "no zone is attributed to a claimed name other than the verified one"

@@ -86,6 +86,35 @@
       (scm->json-string `((token . ,token) (operation . ,(symbol->string operation))
                          (arguments . ,(encode-data arguments)))))))
 
+(define (participant-presence participants inventory)
+  (define (object? value) (and (list? value) (every pair? value)))
+  (define (text? value) (and (string? value) (<= 1 (string-length value) 256)))
+  (define valid?
+    (and (object? inventory) (text? (assoc-ref inventory "owner"))
+         (vector? (assoc-ref inventory "sessions"))
+         (<= (vector-length (assoc-ref inventory "sessions")) 128)
+         (every (lambda (session)
+                  (and (object? session) (text? (assoc-ref session "ownerId"))
+                       (member (assoc-ref session "status") '("active" "idle" "retained"))))
+                (vector->list (assoc-ref inventory "sessions")))))
+  (define sessions (if valid? (vector->list (assoc-ref inventory "sessions")) '()))
+  (list->vector
+    (map (lambda (participant)
+           (if (equal? "owner" (assoc-ref participant "kind")) participant
+               (let* ((statuses (map (lambda (session) (assoc-ref session "status"))
+                                     (filter (lambda (session)
+                                               (equal? (assoc-ref participant "id")
+                                                       (assoc-ref session "ownerId"))) sessions)))
+                      (presence
+                        (cond ((not (and valid?
+                                         (equal? (assoc-ref participant "origin")
+                                                 (assoc-ref inventory "owner")))) "unknown")
+                              ((member "active" statuses) "working")
+                              ((member "idle" statuses) "idle")
+                              (else "offline"))))
+                 (acons "presence" presence (alist-delete "presence" participant)))))
+         (vector->list participants))))
+
 (define* (serve-isolated socket state-file token-file #:key
                           agents (execute execute-effect))
   "Serve isolated Scheme with host-owned, single-use effect approvals."
@@ -129,6 +158,20 @@
              (alist-delete 'effects snapshot)))
     (define state-lock (make-recursive-mutex))
     (define write-lock (make-recursive-mutex))
+    (define presence-lock (make-mutex))
+    (define presence-revision 0)
+    (define observed-participants #f)
+    (define (stage-with-presence)
+      (with-mutex presence-lock
+        (let* ((inventory (and agents (catch #t agents (lambda _ #f))))
+               (base (stage-store-snapshot stage))
+               (participants (participant-presence (assoc-ref base "participants") inventory)))
+          (unless (equal? participants observed-participants)
+            (set! observed-participants participants)
+            (set! presence-revision (+ 1 presence-revision)))
+          (acons "participants" participants
+                 (acons "revision" (+ (assoc-ref base "revision") presence-revision)
+                        (alist-delete "revision" (alist-delete "participants" base)))))))
     ;; Effects live outside the stage store, so snapshot and look revisions add this durable counter.
     (define effects-revision (or (assq-ref snapshot 'effects-revision) 0))
     (define (set-field! key value)
@@ -234,7 +277,7 @@
       (false-if-exception (sync-stage!)))
     (define (sync-stage!)
       "Push the current stage to the worker; any failure refuses the evaluation."
-      (let ((text (object->string `(%stage-mirror! ',(stage-store-snapshot stage)))))
+      (let ((text (object->string `(%stage-mirror! ',(stage-with-presence)))))
         (unless (< (string-length text) 1048576)
           (error "Stage state exceeds the 1 MiB worker mirror; refusing evaluation until the owner removes zones"))
         (let ((reply (catch #t
@@ -300,8 +343,10 @@
         (when (> (+ (length effects) (length (assq-ref snapshot 'effects))) 256)
           (error "Effect history full; archive decided proposals from the owner console"))))
     (define (look-data zone)
-      (let ((data (or (stage-store-look-data stage zone) (error "Unknown zone" zone)))
-            (offset (with-mutex state-lock effects-revision)))
+      (let* ((observed (stage-with-presence))
+             (data (or (stage-store-look-data stage zone) (error "Unknown zone" zone)))
+             (offset (+ (with-mutex state-lock effects-revision)
+                        (- (assoc-ref observed "revision") (assoc-ref observed "stageRevision")))))
         (map (lambda (entry)
                (if (equal? "revision" (car entry)) (cons "revision" (+ (cdr entry) offset)) entry))
              data)))
@@ -455,7 +500,7 @@
                  (stage-store-image stage expected zone sha256))
                 (_ (stage-error-reply 'bad-args "Expected a generation, zone and sha256")))))
            ((stage-snapshot)
-            (let* ((base (stage-store-snapshot stage))
+            (let* ((base (stage-with-presence))
                    (observed (with-mutex state-lock (cons effects-revision (effects-json)))))
               (json-result (append (alist-delete "revision" base)
                                    `(("revision" . ,(+ (assoc-ref base "revision") (car observed)))

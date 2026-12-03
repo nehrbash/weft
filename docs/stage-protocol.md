@@ -62,12 +62,23 @@ to observe their outcome.
 
 Snapshots contain `{protocol, generation, revision, stageRevision, workspace,
 zones, layout, routes, control:{locked,driver,connection,epoch}, participants,
-decisions, effects}`. `revision` is the wait cursor and includes effect
+decisions, effects}`. `revision` is the wait cursor and includes effect and presence
 changes; `stageRevision` is the raw stage revision, comparable with a result's
 `revision`. `workspace` fences effect decisions. `control.connection` is the
 owner connection holding the driver lease, `"cli"` for owner requests without a
 bridge, or null when an agent or nobody drives; compare it with `hello`'s
 `connection` to tell this console from another.
+
+Agent participants carry `presence`: `working`, `idle`, `offline`, or `unknown`.
+The workspace host derives it from the configured broker's session inventory,
+matching both broker owner and participant identity. Active sessions take
+precedence over idle sessions; retained or absent sessions are offline. Failed
+discovery, malformed inventory, or a different broker owner yields unknown.
+Presence is observed on snapshots, is not persisted, and grants no authority.
+`verified` describes identity and `retired` describes stage admission; neither
+establishes whether an agent is running. Viewers must show cached presence as
+unknown when disconnected. Offline and retired records remain available for
+attribution and history.
 
 ## Images
 

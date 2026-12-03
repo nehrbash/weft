@@ -39,6 +39,7 @@
     ("detach" (set! disconnected #t) '(("detached" . #t)))
     ("profiles" '(("profiles" . #((("name" . "codex") ("cwd" . "/remote/project"))))))
     ("sessions" `(("sessions" . #()) ("owner" . ,remote-owner)))
+    ("stalled" (sleep 2) '())
     ("import" (set! imports (+ imports 1)) '(("sessionId" . "imported")))
     (_ (error "Unexpected remote operation" request))))
 
@@ -54,6 +55,11 @@
         (write `(execl ,(string-append root "/bin/weft") "weft" "agent-bridge") port) (newline port)))
     (chmod ssh-path #o700)
     (set! stop-remote (start-agent-service remote-path #f #:dispatch remote-handler #:close (lambda () #t)))
+    (let ((started (now)))
+      (test-error "bounded broker observation times out" #t
+        (agent-request '(("op" . "stalled")) remote-path #:seconds 0.5))
+      (test-assert "stalled broker cannot hold the observer for its default deadline"
+        (< (- (now) started) 1.5)))
     (set! stop-local (start-agent-service local-path (string-append directory "/state")
                       #:legacy-claims '(((path . "/legacy") (holder . "codex:old") (sticky . #t)))
                       #:dispatch (lambda (request)

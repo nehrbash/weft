@@ -63,9 +63,9 @@
     (throw 'agent-rejected (assoc-ref reply "error")))
   (assoc-ref reply "result"))
 
-(define* (agent-request request #:optional (path (agent-socket-path)))
+(define* (agent-request request #:optional (path (agent-socket-path)) #:key (seconds 15))
   "Send one broker request without retrying an ambiguous operation."
-  (decode-reply (transport-request path request #:seconds 15)))
+  (decode-reply (transport-request path request #:seconds seconds)))
 
 (define (valid-name? name)
   (and (string? name) (<= 1 (string-length name) 128)

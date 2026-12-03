@@ -86,7 +86,7 @@
           (flock lock (logior LOCK_EX LOCK_NB))
           (let ((broker (agent-socket-path (default-socket-path))))
             (serve-isolated (isolated-socket) (migrate-workspace-state!) (owner-token-file)
-              #:agents (lambda () (agent-request '(("op" . "sessions")) broker)))))
+              #:agents (lambda () (agent-request '(("op" . "sessions")) broker #:seconds 0.5)))))
         (lambda () (close-port lock))))))
 
 (define (owner operation arguments)
