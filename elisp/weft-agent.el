@@ -41,6 +41,51 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 (defvar-local weft-agent--agent nil)
 (defvar-local weft-agent--tracked nil)
 (defvar-local weft-agent--replacement nil)
+(defvar-local weft-agent--origin nil)
+(defvar-local weft-agent--resume nil)
+(defvar-local weft-agent--restore-error nil)
+(defvar-local weft-agent--retry-timer nil)
+(defvar-local weft-agent--retry-count 0)
+
+(defcustom weft-agent-auto-reconnect t
+  "Retry disconnected hosted tabs without resubmitting prompts."
+  :type 'boolean)
+
+(defun weft-agent--schedule-reconnect ()
+  (when (and weft-agent-auto-reconnect weft-agent-mode
+             (not weft-agent--stopping) weft-agent--session
+             (not (buffer-live-p weft-agent--replacement))
+             (not (timerp weft-agent--retry-timer))
+             (< weft-agent--retry-count 12))
+    (setq weft-agent--retry-timer
+          (run-at-time
+           (min 30 (expt 2 weft-agent--retry-count)) nil
+           (lambda (buffer)
+             (when (buffer-live-p buffer)
+               (with-current-buffer buffer
+                 (setq weft-agent--retry-timer nil)
+                 (when (and weft-agent-mode weft-agent-auto-reconnect
+                            (not weft-agent--stopping))
+                   (if (shell-maker-busy)
+                       (weft-agent--schedule-reconnect)
+                     (cl-incf weft-agent--retry-count)
+                     (when (buffer-live-p weft-agent--origin)
+                       (with-current-buffer weft-agent--origin (cl-incf weft-agent--retry-count)))
+                     (condition-case err
+                         (save-window-excursion (weft-agent-reconnect))
+                       (error
+                        (message "Weft reconnect: %s" (error-message-string err))
+                        (weft-agent--schedule-reconnect))))))))
+           (current-buffer)))))
+
+(defun weft-agent--client-ended (&rest arguments)
+  (let* ((client (plist-get arguments :client))
+         (buffer (map-elt client :context-buffer)))
+    (when (and (map-elt client :weft-local-directory) (buffer-live-p buffer)
+               (map-elt client :process))
+      (with-current-buffer buffer
+        (when (eq client (map-elt agent-shell--state :client))
+          (weft-agent--schedule-reconnect))))))
 
 (defun weft-agent--environment (overrides)
   (let (seen result)
@@ -152,12 +197,34 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 
 (with-eval-after-load 'acp
   (advice-add 'acp--start-client :around #'weft-agent--start-local-client)
-  (advice-add 'acp-send-request :around #'weft-agent--send-request))
+  (advice-add 'acp-send-request :around #'weft-agent--send-request)
+  (advice-add 'acp--fail-pending-requests :after #'weft-agent--client-ended))
 
 (defun weft-agent--send-request (send &rest arguments)
   "Add a reconnect action to authoritative hosted-connection failures."
   (let ((client (plist-get arguments :client))
         (failure (plist-get arguments :on-failure)))
+    (when (and (map-elt client :weft-local-directory)
+               (equal (map-nested-elt (plist-get arguments :request) '(:method)) "session/load"))
+      (let ((request (copy-tree (plist-get arguments :request)))
+            (success (plist-get arguments :on-success)))
+        (setf (alist-get 'allowHistoryGap
+                         (alist-get 'weft (alist-get '_meta (alist-get :params request)))) t)
+        (setq arguments (plist-put arguments :request request))
+        (when success
+          (setq arguments
+                (plist-put arguments :on-success
+                           (lambda (response)
+                             (when (eq t (map-nested-elt response '(_meta weft activeTurn)))
+                               ;; Attaching a viewer must not reconfigure the running turn.
+                               (dolist (key '(:set-model :set-session-mode :set-config-options))
+                                 (setf (map-elt agent-shell--state key) t)))
+                             (funcall success response)
+                             (when (eq t (map-nested-elt response '(_meta weft historyGap)))
+                               (agent-shell--update-bootstrapping-fragment
+                                :state agent-shell--state :block-id "weft-history-gap"
+                                :body (agent-shell--make-boxed-message
+                                       :text "Earlier history is unavailable in this view. Attached to the running turn; new output follows.")))))))))
     (when (and failure (map-elt client :weft-local-directory))
       (setq arguments
             (plist-put
@@ -173,7 +240,12 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
                                             (map-nested-elt agent-shell--state '(:session :id))))
                                    " Use M-x weft-agent-reconnect to restore this session without resubmitting work."
                                  " Start a new hosted tab."))))
-               (funcall failure error raw)))))
+               (when (equal (map-nested-elt (plist-get arguments :request) '(:method)) "session/load")
+                 (setq weft-agent--restore-error error))
+               (funcall failure error raw)
+               (when (member (map-nested-elt error '(data weft reason))
+                             '("not-initialized" "session-not-loaded" "provider-disconnected"))
+                 (weft-agent--schedule-reconnect))))))
     (apply send arguments)))
 
 (cl-defun weft-agent--observer-ready (&key state acp-request)
@@ -197,17 +269,26 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
         (session (plist-get arguments :session-id)))
     (when (and (buffer-live-p buffer)
                (buffer-local-value 'weft-agent--target buffer))
+      (with-current-buffer buffer
+        (let ((resume-arguments (copy-sequence arguments)))
+          (setq weft-agent--resume
+                (lambda () (apply #'weft-agent--strict-resume original resume-arguments))
+                weft-agent--restore-error nil)))
       ;; A failed restore must not replace a saved tab with a fresh conversation.
       (setq arguments
-            (plist-put arguments :on-failure
+            (plist-put (copy-sequence arguments) :on-failure
                        (lambda ()
                          (with-current-buffer buffer
                            (funcall
                             (agent-shell--make-error-handler
                              :state agent-shell--state :shell-buffer buffer)
                             `((code . -32000)
-                              (message . ,(format "Cannot restore Weft session %s. Its reference is retained; use weft-agent-reconnect to retry." session)))
-                            nil))))))
+                              (message . ,(format "Cannot restore Weft session %s: %s. Its reference is retained; use weft-agent-reconnect to retry."
+                                                  session
+                                                  (or (map-elt weft-agent--restore-error 'message)
+                                                      "session load failed"))))
+                            nil)
+                           (weft-agent--schedule-reconnect))))))
     (apply original arguments)))
 
 (with-eval-after-load 'agent-shell
@@ -280,13 +361,48 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
       (weft-agent--write-records records)
       (setq weft-agent--records records))))
 
+(defun weft-agent--prune-failed-tabs (healthy)
+  "Remove empty failed duplicates of HEALTHY, preserving its recovery origin."
+  (when (buffer-live-p healthy)
+    (with-current-buffer healthy
+      (when (and weft-agent--target weft-agent--session
+                 (agent-shell-initialized-p)
+                 (process-live-p (map-nested-elt agent-shell--state '(:client :process))))
+        (let ((target weft-agent--target)
+              (session weft-agent--session)
+              (origin weft-agent--origin)
+              removed)
+          (dolist (buffer (weft-agent--buffers))
+            (unless (or (eq buffer healthy) (eq buffer origin))
+              (with-current-buffer buffer
+                (when (and (equal target weft-agent--target)
+                           (equal session weft-agent--session)
+                           (not (agent-shell-initialized-p))
+                           (not (process-live-p (map-nested-elt agent-shell--state '(:client :process))))
+                           (not (shell-maker-busy))
+                           (seq-every-p
+                            (lambda (request)
+                              (member (map-elt request :method) '("initialize" "session/load")))
+                            (map-elt agent-shell--state :active-requests))
+                           (not (map-elt agent-shell--state :pending-prompts))
+                           (not (bound-and-true-p agent-shell--pending-directory-cleanup))
+                           (string-empty-p (or (agent-shell--prompt-input) "")))
+                  (let ((name (buffer-name))
+                        (weft-agent--stopping t))
+                    (when (kill-buffer buffer) (push name removed)))))))
+          (nreverse removed))))))
+
 (defun weft-agent--save-safely ()
   (when (and weft-agent-mode (zerop (minibuffer-depth)))
     (condition-case error
-        (weft-agent-save)
+        (progn
+          (dolist (buffer (weft-agent--buffers))
+            (weft-agent--prune-failed-tabs buffer))
+          (weft-agent-save))
       (error (message "Weft tabs: %s" (error-message-string error))))))
 
 (defun weft-agent--on-kill ()
+  (when (timerp weft-agent--retry-timer) (cancel-timer weft-agent--retry-timer))
   (when (and weft-agent-mode (not weft-agent--stopping))
     (let ((key (cons weft-agent--target weft-agent--session)))
       (setq weft-agent--records
@@ -323,9 +439,10 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
           (lambda (buffer) (weft-agent--bridge-client target buffer)))
     config))
 
-(defun weft-agent-start (target &optional session directory agent)
+(defun weft-agent-start (target &optional session directory agent no-focus)
   "Open TARGET through local Weft, loading SESSION when supplied.
-DIRECTORY controls Emacs file navigation; the owner profile controls execution."
+DIRECTORY controls Emacs file navigation; the owner profile controls execution.
+NO-FOCUS starts the tab without displaying it."
   (interactive
    (list (completing-read "Weft profile (peer/profile for remote): "
                           weft-agent-targets nil nil)))
@@ -335,8 +452,11 @@ DIRECTORY controls Emacs file navigation; the owner profile controls execution."
                              (expand-file-name (or directory default-directory))))
          (navigation-directory default-directory)
          (agent-shell-session-strategy 'new)
-         (buffer (agent-shell-start :config (weft-agent--config target agent)
-                                    :session-id session)))
+         (config (weft-agent--config target agent))
+         (buffer (if no-focus
+                     (agent-shell--start :config config :session-id session
+                                         :new-session t :no-focus t)
+                   (agent-shell-start :config config :session-id session))))
     (with-current-buffer buffer
       (setq-local weft-agent--target target
                   weft-agent--session session
@@ -412,14 +532,54 @@ Unavailable sessions remain in the saved list for a later retry."
     (user-error "This buffer has no saved Weft session"))
   (when (shell-maker-busy)
     (user-error "Wait for the current request to finish before reconnecting"))
-  (if (buffer-live-p weft-agent--replacement)
-      (pop-to-buffer weft-agent--replacement)
+  (when (called-interactively-p 'interactive) (setq weft-agent--retry-count 0))
+  (when (timerp weft-agent--retry-timer)
+    (cancel-timer weft-agent--retry-timer)
+    (setq weft-agent--retry-timer nil))
+  (cond
+   ((buffer-live-p weft-agent--origin)
+    (let ((reset (called-interactively-p 'interactive)))
+      (with-current-buffer weft-agent--origin
+        (when reset (setq weft-agent--retry-count 0))
+        (weft-agent-reconnect))))
+   ((buffer-live-p weft-agent--replacement)
+    (let* ((replacement weft-agent--replacement)
+           (reset (called-interactively-p 'interactive))
+           (retryable
+            (with-current-buffer replacement
+              (when reset (setq weft-agent--retry-count 0))
+              (and weft-agent--resume weft-agent--restore-error
+                   (process-live-p (map-nested-elt agent-shell--state '(:client :process)))
+                   (not (member (map-nested-elt weft-agent--restore-error '(data weft reason))
+                                '("not-initialized" "session-not-loaded" "provider-disconnected")))))))
+      (cond
+       (retryable (with-current-buffer replacement (funcall weft-agent--resume)))
+       ((with-current-buffer replacement (shell-maker-busy))
+        (message "Weft reconnect is still initializing"))
+       (t
+        (with-current-buffer replacement
+          (when (timerp weft-agent--retry-timer) (cancel-timer weft-agent--retry-timer))
+          (setq weft-agent--retry-timer nil)
+          (let ((weft-agent--stopping t))
+            (acp-shutdown :client (map-elt agent-shell--state :client))))
+        (setq weft-agent--replacement nil)
+        (weft-agent-reconnect)))))
+   ((and weft-agent--resume weft-agent--restore-error
+         (process-live-p (map-nested-elt agent-shell--state '(:client :process)))
+         (not (member (map-nested-elt weft-agent--restore-error '(data weft reason))
+                      '("not-initialized" "session-not-loaded" "provider-disconnected"))))
+    (funcall weft-agent--resume))
+   (t
     (let* ((old-buffer (current-buffer))
            (name (buffer-name))
            (weft-agent--stopping t)
            (buffer (weft-agent-start weft-agent--target weft-agent--session
-                                     weft-agent--directory weft-agent--agent))
+                                     weft-agent--directory weft-agent--agent t))
            subscription)
+      (with-current-buffer buffer
+        (setq weft-agent--origin old-buffer)
+        (setq weft-agent--retry-count
+              (buffer-local-value 'weft-agent--retry-count old-buffer)))
       (setq weft-agent--replacement buffer)
       (when-let* ((client (map-elt agent-shell--state :client)))
         (acp-shutdown :client client))
@@ -430,22 +590,38 @@ Unavailable sessions remain in the saved list for a later retry."
              (lambda (_event)
                (when (agent-shell-initialized-p)
                  (agent-shell-unsubscribe :subscription subscription)
+                 (setq weft-agent--retry-count 0 weft-agent--resume nil
+                       weft-agent--restore-error nil)
                  (when (buffer-live-p old-buffer)
                    (let ((draft (with-current-buffer old-buffer
                                   (agent-shell--prompt-input)))
                          (history (buffer-local-value 'comint-input-ring old-buffer))
-                         (group (and (boundp 'term-panel-group)
+                         (pending (map-elt (buffer-local-value 'agent-shell--state old-buffer)
+                                           :pending-prompts))
+                         (group (and (local-variable-p 'term-panel-group old-buffer)
                                      (buffer-local-value 'term-panel-group old-buffer))))
                      (setq-local comint-input-ring history)
+                     (when pending
+                       (setf (map-elt agent-shell--state :pending-prompts)
+                             (append pending (map-elt agent-shell--state :pending-prompts))))
                      (when group (setq-local term-panel-group group))
                      (when draft
                        (agent-shell-insert :shell-buffer buffer :text draft :no-focus t))
+                     (dolist (window (get-buffer-window-list old-buffer nil t))
+                       (let ((dedicated (window-dedicated-p window)))
+                         (unwind-protect
+                             (progn
+                               (set-window-dedicated-p window nil)
+                               (set-window-buffer window buffer))
+                           (set-window-dedicated-p window dedicated))))
                      (let ((weft-agent--stopping t)
                            (kill-buffer-query-functions nil))
                        (kill-buffer old-buffer))
+                     (setq weft-agent--origin nil)
                      (rename-buffer name t)
+                     (when pending (agent-shell--prompt-queue-display))
                      (weft-agent--save-safely)))))))
-      (pop-to-buffer buffer))))
+      buffer))))
 
 (defun weft-agent--hosted-session (native)
   "Return the local broker row whose provider session is NATIVE."

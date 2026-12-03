@@ -36,14 +36,17 @@
           (should (string-match-p "weft-agent-reconnect" (map-elt (car received) 'message)))
           (should (equal (map-elt (car received) 'data) (map-elt original 'data))))))))
 
-(ert-deftest weft-agent-reconnect-preserves-draft-and-history ()
+(ert-deftest weft-agent-reconnect-preserves-draft-history-and-queued-prompts ()
   (let ((old (generate-new-buffer " *weft-reconnect-old*"))
         (new (generate-new-buffer " *weft-reconnect-new*"))
         (history (make-ring 5))
-        opened inserted callback)
+        opened inserted callback displayed)
     (unwind-protect
         (progn
           (ring-insert history "rejected prompt")
+          (with-current-buffer new
+            (setq-local agent-shell--state
+                        (list (cons :pending-prompts '("replacement follow-up")))))
           (with-current-buffer old
             (setq-local weft-agent--target "codex"
                         weft-agent--session "owner/saved"
@@ -51,7 +54,7 @@
                         weft-agent--agent "codex"
                         term-panel-group "work"
                         comint-input-ring history
-                        agent-shell--state nil)
+                        agent-shell--state '((:pending-prompts . ("queued follow-up" "another follow-up"))))
             (cl-letf (((symbol-function 'shell-maker-busy) (lambda () nil))
                       ((symbol-function 'agent-shell--prompt-input) (lambda () "unsent draft"))
                       ((symbol-function 'weft-agent-start)
@@ -70,7 +73,7 @@
                       ((symbol-function 'weft-agent--save-safely) #'ignore)
                       ((symbol-function 'pop-to-buffer) #'ignore))
               (weft-agent-reconnect)))
-          (should (equal opened '("codex" "owner/saved" "/tmp/" "codex")))
+          (should (equal opened '("codex" "owner/saved" "/tmp/" "codex" t)))
           (should (buffer-live-p old))
           (should-not inserted)
           (with-current-buffer new
@@ -82,11 +85,18 @@
                       ((symbol-function 'agent-shell-unsubscribe) (lambda (&rest _) nil))
                       ((symbol-function 'agent-shell-insert)
                        (lambda (&rest args) (setq inserted args)))
+                      ((symbol-function 'agent-shell--prompt-queue-display)
+                       (lambda (&rest _) (setq displayed t)))
+                      ((symbol-function 'agent-shell--prompt-queue-process-next)
+                       (lambda () (ert-fail "Recovery submitted queued work")))
                       ((symbol-function 'weft-agent--save-safely) #'ignore))
               (funcall callback nil))
             (should-not (buffer-live-p old))
             (should (equal term-panel-group "work"))
             (should (eq comint-input-ring history))
+            (should (equal (map-elt agent-shell--state :pending-prompts)
+                           '("queued follow-up" "another follow-up" "replacement follow-up")))
+            (should displayed)
             (should (equal (plist-get inserted :text) "unsent draft"))
             (should-not (plist-get inserted :submit))))
       (dolist (buffer (list old new))
@@ -511,3 +521,233 @@
     (weft-agent-test--focusing '()
       (should-error (weft-agent-focus-session "claude:terminal") :type 'user-error)
       (should-not started))))
+
+(ert-deftest weft-agent-reconnect-retries-failed-replacement ()
+  (let ((old (generate-new-buffer " *weft-old*"))
+        (new (generate-new-buffer " *weft-failed*"))
+        retried)
+    (unwind-protect
+        (cl-letf (((symbol-function 'shell-maker-busy) (lambda () nil))
+                  ((symbol-function 'process-live-p) (lambda (_) t)))
+          (with-current-buffer new
+            (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                        weft-agent--restore-error '((message . "busy"))
+                        agent-shell--state nil
+                        weft-agent--resume (lambda () (setq retried (current-buffer)))))
+          (with-current-buffer old
+            (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                        weft-agent--replacement new)
+            (weft-agent-reconnect))
+          (should (eq retried new)))
+      (kill-buffer old)
+      (kill-buffer new))))
+
+(ert-deftest weft-agent-automatic-reconnect-defers-and-stops ()
+  (with-temp-buffer
+    (setq-local weft-agent--session "saved")
+    (let ((weft-agent-mode t) (weft-agent-auto-reconnect t)
+          callback arguments delay (attempts 0) (busy t))
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (seconds _repeat fn &rest args)
+                   (setq delay seconds callback fn arguments args) :timer))
+                ((symbol-function 'timerp) (lambda (value) (eq value :timer)))
+                ((symbol-function 'shell-maker-busy) (lambda () busy))
+                ((symbol-function 'weft-agent-reconnect)
+                 (lambda () (cl-incf attempts) (error "Unavailable"))))
+        (weft-agent--schedule-reconnect)
+        (should (= delay 1))
+        (funcall callback (car arguments))
+        (should (= attempts 0))
+        (setq busy nil)
+        (dotimes (_ 12) (funcall callback (car arguments)))
+        (should (= attempts 12))
+        (should (= delay 30))
+        (should-not weft-agent--retry-timer)
+        (weft-agent--schedule-reconnect)
+        (should-not weft-agent--retry-timer)))))
+
+(ert-deftest weft-agent-resume-retry-preserves-native-callback ()
+  (with-temp-buffer
+    (setq-local weft-agent--target "codex" weft-agent--session "saved")
+    (let ((weft-agent-mode nil) received reported
+          (callback #'ignore))
+      (cl-letf (((symbol-function 'agent-shell--make-error-handler)
+                 (lambda (&rest _) (lambda (error _) (setq reported error)))))
+        (weft-agent--strict-resume
+         (lambda (&rest args) (setq received args))
+         :shell-buffer (current-buffer) :session-id "saved" :on-session-init callback)
+        (setq weft-agent--restore-error '((message . "Session is busy; attach when idle")))
+        (funcall (plist-get received :on-failure))
+        (should (string-match-p "Session is busy" (map-elt reported 'message)))
+        (funcall weft-agent--resume)
+        (should (eq callback (plist-get received :on-session-init)))
+        (should (equal "saved" (plist-get received :session-id)))))))
+
+(ert-deftest weft-agent-replacement-failure-keeps-original-owner ()
+  (dolist (failure '(dead invalidated))
+    (let ((original (generate-new-buffer " *weft-original*"))
+          (failed (generate-new-buffer " *weft-failed*"))
+          (replacement (generate-new-buffer " *weft-replacement*"))
+          source)
+      (unwind-protect
+          (progn
+            (with-current-buffer original
+              (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                          weft-agent--replacement failed agent-shell--state nil))
+            (with-current-buffer failed
+              (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                          weft-agent--origin original agent-shell--state nil
+                          weft-agent--restore-error
+                          '((data . ((weft . ((reason . "not-initialized"))))))
+                          weft-agent--resume (lambda () (ert-fail "Invalid attachment reused")))
+              (cl-letf (((symbol-function 'shell-maker-busy) (lambda () nil))
+                        ((symbol-function 'process-live-p) (lambda (_) (eq failure 'invalidated)))
+                        ((symbol-function 'acp-shutdown) #'ignore)
+                        ((symbol-function 'weft-agent-start)
+                         (lambda (&rest _) (setq source (current-buffer)) replacement))
+                        ((symbol-function 'agent-shell-subscribe-to) #'ignore)
+                        ((symbol-function 'pop-to-buffer) #'ignore))
+                (weft-agent-reconnect)))
+            (should (eq source original))
+            (should (eq (buffer-local-value 'weft-agent--origin replacement) original))
+            (should (buffer-live-p original)))
+        (dolist (buffer (list original failed replacement)) (kill-buffer buffer))))))
+
+(ert-deftest weft-agent-active-restore-keeps-provider-settings-and-warns-on-gap ()
+  (with-temp-buffer
+    (setq-local agent-shell--state nil)
+    (let (sent warning success)
+      (cl-letf (((symbol-function 'agent-shell--update-bootstrapping-fragment)
+                 (lambda (&rest args) (setq warning args)))
+                ((symbol-function 'agent-shell--make-boxed-message)
+                 (lambda (&rest args) (plist-get args :text))))
+        (weft-agent--send-request
+         (lambda (&rest args) (setq sent args))
+         :client '((:weft-local-directory . "/tmp/"))
+         :request '((:method . "session/load") (:params . ((sessionId . "saved"))))
+         :on-success (lambda (_)
+                       (should (map-elt agent-shell--state :set-model))
+                       (should (map-elt agent-shell--state :set-session-mode))
+                       (should (map-elt agent-shell--state :set-config-options))
+                       (setq success t)))
+        (should (eq t (map-nested-elt (plist-get sent :request)
+                                      '(:params _meta weft allowHistoryGap))))
+        (funcall (plist-get sent :on-success)
+                 '((_meta . ((weft . ((activeTurn . t) (historyGap . t)))))))
+        (should success)
+        (should (string-match-p "Earlier history is unavailable" (plist-get warning :body)))))))
+
+(ert-deftest weft-agent-cleanup-removes-only-empty-failed-duplicates ()
+  (weft-agent-test--with-state
+    (let* ((kinds '(healthy empty draft queued active initialized live origin unrelated refused initializing))
+           (buffers (mapcar (lambda (kind) (generate-new-buffer (format " *weft-cleanup-%s*" kind))) kinds))
+           (healthy (car buffers))
+           (origin (nth 7 buffers))
+           (weft-agent--records (list (weft-agent-test--record "saved"))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'process-live-p) (lambda (p) (eq p :live)))
+                    ((symbol-function 'agent-shell-initialized-p)
+                     (lambda () (memq (current-buffer) (list healthy (nth 5 buffers)))))
+                    ((symbol-function 'shell-maker-busy) (lambda () nil))
+                    ((symbol-function 'agent-shell--prompt-input)
+                     (lambda () (when (eq (current-buffer) (nth 2 buffers)) "keep draft"))))
+            (cl-mapc
+             (lambda (kind buffer)
+               (with-current-buffer buffer
+                 (setq-local weft-agent--target "redfish/codex"
+                             weft-agent--session (if (eq kind 'unrelated) "other" "saved")
+                             agent-shell--state
+                             `((:client . ((:process . ,(when (memq kind '(healthy live)) :live))))
+                               (:pending-prompts . ,(when (eq kind 'queued) '("queued work")))
+                               (:active-requests . ,(cond ((eq kind 'active) '(((:method . "session/prompt"))))
+                                                         ((eq kind 'initializing) '(((:method . "initialize"))))))))
+                 (when (eq kind 'refused) (setq-local kill-buffer-query-functions (list (lambda () nil))))
+                 (add-hook 'kill-buffer-hook #'weft-agent--on-kill nil t)))
+             kinds buffers)
+            (with-current-buffer healthy (setq weft-agent--origin origin))
+            (let ((names (mapcar #'buffer-name (list (nth 1 buffers) (nth 10 buffers)))))
+              (should (equal (sort (weft-agent--prune-failed-tabs healthy) #'string<)
+                             (sort names #'string<))))
+            (should (equal weft-agent--records (list (weft-agent-test--record "saved"))))
+            (should-not (buffer-live-p (nth 1 buffers)))
+            (should-not (buffer-live-p (nth 10 buffers)))
+            (dolist (buffer (cons healthy (butlast (cddr buffers)))) (should (buffer-live-p buffer)))
+            (should-not (weft-agent--prune-failed-tabs healthy)))
+        (let ((weft-agent--stopping t))
+          (dolist (buffer buffers)
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (setq-local kill-buffer-query-functions nil)
+                (kill-buffer buffer)))))))))
+
+(ert-deftest weft-agent-cleanup-requires-a-connected-replacement ()
+  (with-temp-buffer
+    (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                agent-shell--state nil)
+    (cl-letf (((symbol-function 'agent-shell-initialized-p) (lambda () t))
+              ((symbol-function 'weft-agent--buffers) (lambda () (ert-fail "No healthy connection"))))
+      (should-not (weft-agent--prune-failed-tabs (current-buffer))))))
+
+(ert-deftest weft-agent-reconnect-reuses-windows-without-stealing-focus ()
+  (dolist (switch-away '(nil t))
+    (let ((old (generate-new-buffer " *weft-window-old*"))
+          (new (generate-new-buffer " *weft-window-new*"))
+          (other (generate-new-buffer " *weft-window-other*"))
+          callback)
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (let* ((window (selected-window))
+                   (sibling (split-window-right)))
+              (set-window-buffer window old)
+              (set-window-buffer sibling other)
+              (set-window-dedicated-p window t)
+              (with-current-buffer old
+                (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                            agent-shell--state nil comint-input-ring (make-ring 5))
+                (cl-letf (((symbol-function 'shell-maker-busy) (lambda () nil))
+                          ((symbol-function 'weft-agent-start)
+                           (lambda (_target _session _directory _agent no-focus)
+                             (should no-focus)
+                             new))
+                          ((symbol-function 'agent-shell-subscribe-to)
+                           (lambda (&rest args) (setq callback (plist-get args :on-event))))
+                          ((symbol-function 'pop-to-buffer)
+                           (lambda (&rest _) (ert-fail "Reconnect opened a window"))))
+                  (weft-agent-reconnect)))
+              (should (eq (window-buffer window) old))
+              (should (= (length (window-list)) 2))
+              (when switch-away
+                (set-window-dedicated-p window nil)
+                (set-window-buffer window other))
+              (select-window sibling)
+              (with-current-buffer new
+                (cl-letf (((symbol-function 'agent-shell-initialized-p) (lambda () t))
+                          ((symbol-function 'agent-shell-unsubscribe) #'ignore)
+                          ((symbol-function 'agent-shell--prompt-input) (lambda () nil))
+                          ((symbol-function 'weft-agent--save-safely) #'ignore))
+                  (funcall callback nil)))
+              (should (eq (selected-window) sibling))
+              (should (eq (window-buffer sibling) other))
+              (should (= (length (window-list)) 2))
+              (should (eq (window-buffer window) (if switch-away other new)))
+              (unless switch-away (should (window-dedicated-p window)))
+              (should-not (buffer-live-p old))))
+        (dolist (buffer (list old new other))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
+(ert-deftest weft-agent-background-start-passes-no-focus-to-native-start ()
+  (require 'agent-shell)
+  (with-temp-buffer
+    (let ((buffer (current-buffer)) arguments)
+      (cl-letf (((symbol-function 'weft-agent--read) #'ignore)
+                ((symbol-function 'weft-agent--config) (lambda (&rest _) :config))
+                ((symbol-function 'weft-agent--track) #'ignore)
+                ((symbol-function 'agent-shell--start)
+                 (lambda (&rest args) (setq arguments args) buffer))
+                ((symbol-function 'agent-shell-start)
+                 (lambda (&rest _) (ert-fail "Foreground startup during recovery"))))
+        (weft-agent-start "codex" "saved" "/tmp/" "codex" t)
+        (should (plist-get arguments :no-focus))
+        (should (plist-get arguments :new-session))
+        (should (equal (plist-get arguments :session-id) "saved"))))))

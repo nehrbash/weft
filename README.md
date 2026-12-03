@@ -368,15 +368,30 @@ each accepted `session/push` before the bridge releases foreign turn content.
 Plain ACP clients may use `weft acp PROFILE`, with a single attached view.
 
 One client controls a turn and its permission requests. Concurrent prompts are
-rejected. New views attach while idle; existing observers receive later turns.
+rejected. Observer-capable views can attach during a running turn. Each receives
+retained history, its load response, an active-turn push, then live output and
+completion in order. Attaching never submits a prompt or reloads the provider.
+The original controller retains permission and cancellation authority; a new
+observer cannot recover that authority after the controller disconnects.
 Disconnecting an editor leaves the provider running. An unanswered permission is
 cancelled when its controlling attachment disconnects or its lease expires.
 `M-x weft-agent-reconnect` reloads the saved conversation without repeating a
-prompt. It retains the unsent draft, input history, and tab group. Failed requests
+prompt. It retains the unsent draft, input history, and tab group. The replacement
+initializes in the background, then takes over windows still showing the original
+tab without opening windows or changing focus. Failed requests
 are never resubmitted automatically; rejected input remains in input history.
+With `weft-agent-auto-reconnect` enabled (the default), disconnected tabs and
+failed restores retry up to 12 times, with delays increasing from 1 to 30 seconds.
+Restoration waits for local requests to finish; the provider may continue working.
+Manual reconnect resets the retry budget. Dead or invalidated
+attachments receive a fresh handshake. Empty failed duplicates are removed after recovery; drafts and queued prompts are preserved.
 Lost acknowledgements are reported as uncertain, never blindly retried.
-History-retention gaps require an idle reload; they are not displayed as complete
-history. Empty conversations may not yet be saved by the provider and can fail
+During active attachment, clients must explicitly opt into a partial-history view
+with `params._meta.weft.allowHistoryGap`. The load result reports
+`_meta.weft.historyGap`; Emacs displays an earlier-history warning and receives
+new output. Without that support, gaps fail visibly. Idle gaps require a provider
+reload after other views detach. Active attachment also preserves the running
+provider's model, mode and configuration. Empty conversations may not yet be saved by the provider and can fail
 to resume; their references remain available rather than becoming new sessions.
 
 `weft-agent-mode` saves hosted tab references, names, groups and order to

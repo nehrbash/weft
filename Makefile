@@ -8,6 +8,7 @@ build:
 check: build
 	cargo test --locked
 	guile --no-auto-compile -L modules tests/runtime.scm
+	guile --no-auto-compile -L modules tests/namespaces.scm
 	guile --no-auto-compile -L modules tests/state.scm
 	guile --no-auto-compile -L modules tests/recovery.scm
 	guile --no-auto-compile -L modules tests/ownership.scm
@@ -16,6 +17,7 @@ check: build
 	guile --no-auto-compile -L modules tests/jobs.scm
 	guile --no-auto-compile -L modules tests/agents.scm
 	guile --no-auto-compile -L modules tests/acp.scm
+	guile --no-auto-compile -L modules tests/acp-attach.scm
 	guile --no-auto-compile -L modules tests/participant.scm
 	guile --no-auto-compile -L modules tests/acp-transport.scm
 	guile --no-auto-compile -L modules tests/orchestration.scm
@@ -24,6 +26,7 @@ check: build
 	guile --no-auto-compile -L modules tests/stdio-transport.scm
 	guile --no-auto-compile -L modules tests/transport-request.scm
 	guile --no-auto-compile -L modules tests/isolated.scm
+	guile --no-auto-compile -L modules tests/namespace-isolated.scm
 	guile --no-auto-compile -L modules tests/cli.scm
 	guile --no-auto-compile -L modules tests/stage.scm
 	guile --no-auto-compile -L modules tests/stage-runtime.scm
