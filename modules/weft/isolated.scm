@@ -86,9 +86,13 @@
       (scm->json-string `((token . ,token) (operation . ,(symbol->string operation))
                          (arguments . ,(encode-data arguments)))))))
 
-(define (participant-presence participants inventory)
+(define (participant-presence participants inventory previous)
   (define (object? value) (and (list? value) (every pair? value)))
   (define (text? value) (and (string? value) (<= 1 (string-length value) 256)))
+  (define (participant-id? value)
+    (and (text? value) (<= (string-length value) 128) (not (equal? value "owner"))
+         (string-every (lambda (c) (or (char-alphabetic? c) (char-numeric? c)
+                                      (memv c '(#\- #\_ #\. #\: #\/)))) value)))
   (define valid?
     (and (object? inventory) (text? (assoc-ref inventory "owner"))
          (vector? (assoc-ref inventory "sessions"))
@@ -98,6 +102,22 @@
                        (member (assoc-ref session "status") '("active" "idle" "retained"))))
                 (vector->list (assoc-ref inventory "sessions")))))
   (define sessions (if valid? (vector->list (assoc-ref inventory "sessions")) '()))
+  (define durable (vector->list participants))
+  (define durable-ids (map (lambda (p) (assoc-ref p "id")) durable))
+  (define extra
+    (if valid?
+        (map (lambda (id)
+               `(("id" . ,id) ("kind" . "agent") ("verified" . #f)
+                 ("retired" . #f) ("origin" . ,(assoc-ref inventory "owner"))))
+             (sort (delete-duplicates
+                     (filter-map (lambda (session)
+                                   (let ((id (assoc-ref session "ownerId")))
+                                     (and (member (assoc-ref session "status") '("active" "idle"))
+                                          (participant-id? id) (not (member id durable-ids)) id)))
+                                 sessions)) string<?))
+        (let ((retained (filter (lambda (p) (not (member (assoc-ref p "id") durable-ids)))
+                                (vector->list previous))))
+          (take retained (min 128 (length retained))))))
   (list->vector
     (map (lambda (participant)
            (if (equal? "owner" (assoc-ref participant "kind")) participant
@@ -113,7 +133,7 @@
                               ((member "idle" statuses) "idle")
                               (else "offline"))))
                  (acons "presence" presence (alist-delete "presence" participant)))))
-         (vector->list participants))))
+         (append durable extra))))
 
 (define* (serve-isolated socket state-file token-file #:key
                           agents (execute execute-effect))
@@ -165,7 +185,8 @@
       (with-mutex presence-lock
         (let* ((inventory (and agents (catch #t agents (lambda _ #f))))
                (base (stage-store-snapshot stage))
-               (participants (participant-presence (assoc-ref base "participants") inventory)))
+               (participants (participant-presence (assoc-ref base "participants") inventory
+                                                   (or observed-participants '#()))))
           (unless (equal? participants observed-participants)
             (set! observed-participants participants)
             (set! presence-revision (+ 1 presence-revision)))

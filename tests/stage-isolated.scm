@@ -1,4 +1,4 @@
-(use-modules (weft isolated) (weft daemon) (weft state) (weft console) (json)
+(use-modules (weft isolated) (weft daemon) (weft state) (weft console) (weft database) (json)
              (srfi srfi-64) (srfi srfi-1) (srfi srfi-13) (ice-9 rdelim))
 (test-begin "stage-isolated")
 (define runner (test-runner-current))
@@ -66,20 +66,90 @@
                                                 ("revision" . ,(assoc-ref before "revision")) ("seconds" . 1))))) "\n"))
       #:output output)
     (assoc-ref (json-string->scm (get-output-string output)) "result")))
-(define (presence snap)
-  (assoc-ref (find (lambda (p) (equal? "claude:abc" (assoc-ref p "id")))
-                   (vector->list (assoc-ref snap "participants"))) "presence"))
+(define (peer snap)
+  (find (lambda (p) (equal? "claude:abc" (assoc-ref p "id")))
+        (vector->list (assoc-ref snap "participants"))))
+(define (presence snap) (and (peer snap) (assoc-ref (peer snap) "presence")))
 (define (stage . args) (json-string->scm (assq-ref (apply owner 'stage args) 'value)))
 (define (zone-of snap id)
   (let loop ((zones (vector->list (assoc-ref snap "zones"))))
     (cond ((null? zones) #f) ((equal? id (assoc-ref (car zones) "id")) (car zones)) (else (loop (cdr zones))))))
+(let* ((project (@@ (weft isolated) participant-presence))
+       (durable (list->vector
+                  (cons '(("id" . "owner") ("kind" . "owner"))
+                        (map (lambda (n) `(("id" . ,(format #f "old:~a" n)) ("kind" . "agent") ("origin" . "me")))
+                             (iota 127)))))
+       (inventory `(("owner" . "me")
+                    ("sessions" . ,(list->vector
+                                     (map (lambda (n) `(("ownerId" . ,(format #f "new:~a" n)) ("status" . "idle")))
+                                          (iota 128))))))
+       (projected (project durable inventory '#())))
+  (test-equal "roster fits all durable and live-only peers" 256 (vector-length projected))
+  (test-equal "failed observation retains bounded live-only membership" 256
+    (vector-length (project durable #f projected)))
+  (test-assert "failed observation retains no cached live status"
+    (every (lambda (p) (equal? "unknown" (assoc-ref p "presence"))) (cdr (vector->list (project durable #f projected)))))
+  (test-equal "reserved and malformed identities cannot synthesize participants" 128
+    (vector-length
+      (project durable '(("owner" . "me")
+                         ("sessions" . #((("ownerId" . "owner") ("status" . "active"))
+                                         (("ownerId" . "bad id") ("status" . "idle"))))) '#())))
+  (let ((peers (project durable
+                       `(("owner" . "me")
+                         ("sessions" . #((("ownerId" . ,(make-string 129 #\a)) ("status" . "idle"))
+                                         (("ownerId" . "new:peer") ("status" . "idle"))
+                                         (("ownerId" . "new:peer") ("status" . "active"))))) '#())))
+    (test-equal "oversized identity does not hide representable peers or duplicate sessions" 129 (vector-length peers))
+    (test-equal "live-only duplicate sessions aggregate working presence" "working"
+      (assoc-ref (vector-ref peers 128) "presence")))
+  (test-equal "foreign broker cannot replace a durable identity" "unknown"
+    (assoc-ref (vector-ref
+                 (project durable '(("owner" . "foreign")
+                                    ("sessions" . #((("ownerId" . "old:0") ("status" . "active"))))) '#()) 1)
+               "presence")))
 (dynamic-wind
   start!
   (lambda ()
+    (let ((before (snapshot)))
+      (test-equal "live peer appears before its first workspace evaluation" "working" (presence before))
+      (test-equal "discovery does not fabricate a stage credential" #f (assoc-ref (peer before) "verified"))
+      (test-equal "anonymous worker sees the live peer before it joins" "working"
+        (presence (call-with-input-string (assq-ref (anonymous "(stage-snapshot)") 'value) read)))
+      (sessions! "idle")
+      (test-equal "live-only peer follows broker turn completion" "idle" (presence (wait-snapshot before)))
+      (inventory! 'unavailable)
+      (test-equal "failed discovery retains a live-only peer as unknown" "unknown" (presence (snapshot)))
+      (inventory! '(("owner" . "me") ("sessions" . #((("ownerId" . "claude:abc") ("status" . "broken"))))))
+      (test-equal "malformed inventory retains a live-only peer as unknown" "unknown" (presence (snapshot)))
+      (sessions! "retained")
+      (test-equal "successful retained inventory removes a live-only peer" #f (peer (snapshot)))
+      (sessions! "active")
+      (test-equal "live-only peer reappears after recovery" "working" (presence (snapshot)))
+      (sessions!)
+      (test-equal "successful absent inventory removes a live-only peer" #f (peer (snapshot)))
+      (sessions! "active")
+      (test-assert "observation grants no anonymous stage authority"
+        (string-contains (assq-ref (anonymous "(stage-acquire!)") 'output) "unverified"))
+      (let ((after (snapshot)))
+        (test-equal "roster changes do not mutate durable stage revision" (assoc-ref before "stageRevision")
+          (assoc-ref after "stageRevision"))
+        (test-equal "roster changes preserve driver control" (assoc-ref before "control") (assoc-ref after "control")))
+      (stop!)
+      (test-equal "observation creates no participant database row" 1
+        (vector-ref (vector-ref (car (database-call state-path
+                                       (list (sql-query "SELECT COUNT(*) FROM stage_participants")))) 0) 0))
+      (database-close! state-path)
+      (inventory! 'unavailable)
+      (start!)
+      (test-equal "restart restores no cached live-only membership" #f (peer (snapshot)))
+      (sessions! "active"))
     (test-equal "sandbox queues a publish" 'ok
       (assq-ref (evaluate "(stage-publish! 'f 'form '((who \"Who\" text)))") 'status))
     (test-assert "host applied it with the verified participant as author"
       (equal? "claude:abc" (assoc-ref (zone-of (snapshot) "f") "participant")))
+    (test-equal "first authenticated evaluation deduplicates live and durable identities" 1
+      (count (lambda (p) (equal? "claude:abc" (assoc-ref p "id"))) (vector->list (assoc-ref (snapshot) "participants"))))
+    (test-assert "authenticated join supplies the durable credential" (assoc-ref (peer (snapshot)) "verified"))
     (test-equal "active broker session is working" "working" (presence (snapshot)))
     (let ((before (snapshot)))
       (sessions! "idle")

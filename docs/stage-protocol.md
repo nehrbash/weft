@@ -69,16 +69,23 @@ owner connection holding the driver lease, `"cli"` for owner requests without a
 bridge, or null when an agent or nobody drives; compare it with `hello`'s
 `connection` to tell this console from another.
 
+The participant roster combines durable stage identities with all live sessions
+from the configured broker, including sessions that have never evaluated workspace
+code. It contains at most 256 records: 128 durable identities and 128 live-only
+identities. Discovery does not enroll a session or grant authority; live-only
+records have `verified:false`. Durable identities and retirement take precedence
+when the same ID appears in both sources.
+
 Agent participants carry `presence`: `working`, `idle`, `offline`, or `unknown`.
-The workspace host derives it from the configured broker's session inventory,
-matching both broker owner and participant identity. Active sessions take
-precedence over idle sessions; retained or absent sessions are offline. Failed
-discovery, malformed inventory, or a different broker owner yields unknown.
-Presence is observed on snapshots, is not persisted, and grants no authority.
-`verified` describes identity and `retired` describes stage admission; neither
-establishes whether an agent is running. Viewers must show cached presence as
-unknown when disconnected. Offline and retired records remain available for
-attribution and history.
+The host matches broker owner and participant identity. Active sessions take
+precedence over idle sessions; retained or absent durable identities are offline.
+Live-only identities disappear after a successful inventory marks them retained
+or absent. Failed or malformed discovery retains their last observed membership
+as unknown; a different broker owner also makes durable identities unknown.
+Presence is observed on snapshots and is not persisted. `verified` describes
+stage credential verification and `retired` describes admission; neither proves
+liveness. Viewers show cached presence as unknown when disconnected. Durable
+offline and retired records remain available for attribution and history.
 
 ## Images
 

@@ -126,6 +126,17 @@
               (any (lambda (e) (string-prefix? "WEFT_PARTICIPANT_CREDENTIAL=" e)) environment))
             (test-assert "the session environment scopes the connection to this runtime directory"
               (member (string-append "XDG_RUNTIME_DIR=" runtime) environment))
+            (let wait ((remaining 100))
+              (let* ((snapshot (owner-snapshot))
+                     (peer (find (lambda (p) (equal? "claude:fixture-1" (get p "id")))
+                                 (vector->list (get snapshot "participants")))))
+                (if (or peer (zero? remaining))
+                    (begin
+                      (test-equal "loaded broker session is visible before its first workspace call" "idle"
+                        (and peer (get peer "presence")))
+                      (test-equal "broker discovery does not join the stage" #f (and peer (get peer "verified")))
+                      (test-equal "broker discovery leaves durable stage revision unchanged" 0 (get snapshot "stageRevision")))
+                    (begin (usleep 20000) (wait (- remaining 1))))))
             (client-session environment "(stage-publish! 'hello 'text \"hi\")")
             (client-session '() "(stage-publish! 'anon 'text \"who am i\")")
             (client-session '("WEFT_PARTICIPANT_CREDENTIAL=forged") "(stage-publish! 'forged 'text \"nope\")")
