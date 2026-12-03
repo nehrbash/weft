@@ -20,6 +20,7 @@ check: build
 	guile --no-auto-compile -L modules tests/daemon.scm
 	guile --no-auto-compile -L modules tests/mcp.scm
 	guile --no-auto-compile -L modules tests/stdio-transport.scm
+	guile --no-auto-compile -L modules tests/transport-request.scm
 	guile --no-auto-compile -L modules tests/isolated.scm
 	guile --no-auto-compile -L modules tests/cli.scm
 

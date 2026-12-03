@@ -116,18 +116,20 @@
                                         (transport-open (list "request-loop" path (number->string seconds))) #t)))
                     (set! clients (cons client clients))
                     client))))))
-    (dynamic-wind
-      (lambda () #t)
-      (lambda ()
-        (catch #t
-          (lambda ()
-            (transport-write (vector-ref client 1) request)
-            (let ((reply (transport-read (vector-ref client 1))))
-              (when (eof-object? reply)
-                (error "Transport closed; operation outcome may be unknown"))
-              reply))
-          (lambda args
-            (with-mutex clients-lock (set! clients (delq client clients)))
-            (transport-close (vector-ref client 1))
-            (apply throw args))))
-      (lambda () (with-mutex clients-lock (vector-set! client 2 #f))))))
+    (let ((completed? #f))
+      (dynamic-wind
+        (lambda () #t)
+        (lambda ()
+          (transport-write (vector-ref client 1) request)
+          (let ((reply (transport-read (vector-ref client 1))))
+            (when (eof-object? reply)
+              (error "Transport closed; operation outcome may be unknown"))
+            (set! completed? #t)
+            reply))
+        (lambda ()
+          (with-mutex clients-lock
+            (if completed?
+                (vector-set! client 2 #f)
+                (set! clients (delq client clients))))
+          ;; Deadline escapes can leave an unread reply in the pooled stream.
+          (unless completed? (transport-close (vector-ref client 1))))))))
