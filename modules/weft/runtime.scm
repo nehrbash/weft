@@ -15,7 +15,7 @@
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -32,7 +32,9 @@
   (stage workspace-stage)
   (actor workspace-actor set-workspace-actor!)
   (stage-ops workspace-stage-ops set-workspace-stage-ops!)
-  (mirror workspace-mirror set-workspace-mirror!))
+  (mirror workspace-mirror set-workspace-mirror!)
+  ;; (fresh . VIEW) when the host mirrored it during this evaluation, (armed . VIEW) for the next one.
+  (effect-view workspace-effect-view set-workspace-effect-view!))
 
 (define (checkpoint! workspace)
   (when (workspace-path workspace)
@@ -81,7 +83,7 @@
     (if (workspace-isolated? workspace)
         '((authority . "Restricted Scheme in a Bubblewrap worker: no home directory or host network. The trusted maintenance endpoint is separate and has local-user authority.")
           (agents . "Call the agent-list MCP tool with {} to discover hosted conversations in this workspace. The connection supplies the scope. Results distinguish active turns, idle sessions and retained history. This read-only host operation does not grant the Scheme worker broker access.")
-          (effects . "effect-propose! takes notify/write-file/run/session-send and a payload. Notify takes text; write-file takes (absolute-path text) and creates a new file; run takes (absolute-cwd argv); session-send takes (target prompt), where target is an ACP buffer name or codex:THREAD-ID. The owner reviews exact content in weft-console. A proposal is not permission and does not execute automatically.")
+          (effects . "effect-propose! takes notify/write-file/run/session-send and a payload. Notify takes text; write-file takes (absolute-path text) and creates a new file; run takes (absolute-cwd argv); session-send takes (target prompt), where target is an ACP buffer name or codex:THREAD-ID. The owner reviews exact content in weft-console. A proposal is not permission and does not execute automatically. It returns the host proposal id and needs a verified participant credential; anonymous sessions are refused. (effect-status ID) returns any retained proposal of yours: state (queued, pending, executing, completed, failed, rejected or interrupted), times, and a receipt preview of up to 1024 characters with receipt-length and receipt-truncated. (effect-list) pages your proposals newest first, 32 at a time; pass #:before ID for older ones. These calls never return other participants' proposals, but shared code or advice that runs inside your evaluation can observe what you read. Decisions advance the look revision, so the wait tool wakes on them.")
           (recovery . "The workspace broker saves explicit definitions, values and zones. Ordinary definitions last until worker restart. Approvals are single-use; interrupted effects are never automatically replayed."))
         '((authority . "Trusted local-user REPL. It is not protected by the isolated workspace's approval gate.")
           (tools . "(tool-define! 'name \"description\" procedure #:properties '((arg (type . \"string\") (description . \"...\"))) #:required '(arg)) exposes PROCEDURE as a typed MCP tool beside evaluate. Types: string, integer, number, boolean; a string may add (enum . #(\"a\" \"b\")). Arguments pass positionally in property order; trailing absent ones are dropped. tool-list and tool-remove! inspect and remove; tool-call invokes one as MCP would. Tools are not snapshotted: define them from the initializer.")
@@ -313,6 +315,49 @@
     (bind 'job-cancel (lambda (id) (job-cancel manager id)))
     (bind 'job-forget (lambda (id) (job-forget manager id)))))
 
+(define (install-effect-bindings! workspace)
+  "Bind the isolated effect API; reinstalled before every evaluation so a peer's redefinition cannot intercept it."
+  (let ((module (workspace-module workspace)))
+    (define (view)
+      (match (workspace-effect-view workspace)
+        ((_ . view) view)
+        (_ (error "Effect state is not synchronized with the host; retry the evaluation"))))
+    (define (queued)
+      (reverse
+       (map (lambda (effect)
+              `((id . ,(caddr effect)) (type . ,(car effect)) (proposer . ,(assq-ref (view) 'participant))
+                (state . queued) (proposed . #f) (decided . #f) (finished . #f) (payload-bytes . #f)
+                (receipt . #f) (receipt-length . #f) (receipt-truncated . #f)))
+            (workspace-effects workspace))))
+    (define (own) (append (queued) (assq-ref (view) 'proposals)))
+    (module-define! module '%effects-mirror!
+      (lambda (data)
+        (unless (and (data? data) (list? data)
+                     (exact-integer? (assq-ref data 'next))
+                     (list? (assq-ref data 'proposals)))
+          (error "Invalid effect mirror"))
+        (set-workspace-effect-view! workspace (cons 'fresh (copy-data data)))
+        #t))
+    (module-define! module 'effect-propose!
+      (lambda (type payload)
+        (unless (assq-ref (view) 'participant)
+          (error "effect-propose! refused: this session has no verified participant credential, so the proposal could not be attributed. Anonymous sessions may read but not propose; reconnect through the Weft broker."))
+        (unless (and (memq type '(notify write-file run session-send))
+                     (data? payload) (< (length (workspace-effects workspace)) 32))
+          (error "Invalid effect proposal or proposal limit reached"))
+        (let ((id (+ (assq-ref (view) 'next) (length (workspace-effects workspace)))))
+          (set-workspace-effects! workspace
+            (append (workspace-effects workspace) (list (list type (copy-data payload) id))))
+          id)))
+    (module-define! module 'effect-list
+      (lambda* (#:key before)
+        (let ((page (if before (filter (lambda (entry) (< (assq-ref entry 'id) before)) (own)) (own))))
+          (copy-data (list-head page (min 32 (length page)))))))
+    (module-define! module 'effect-status
+      (lambda (id)
+        (or (copy-data (find (lambda (entry) (eqv? id (assq-ref entry 'id))) (own)))
+            (error "effect-status: no retained proposal of yours with id" id))))))
+
 (define* (make-workspace #:key (initialize (lambda (module) #t)) state-file isolated?
                           external-persistence?)
   "Create a trusted, process-local Scheme workspace."
@@ -327,7 +372,7 @@
                   (and (not isolated?) (make-stage-store state-file))))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f)))
+                                     external-persistence? stage #f '() #f #f)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -345,14 +390,7 @@
                 (lambda args
                   (error "The shared evaluator is serialized. Read once and wait outside evaluate so peers can write."))))
             '(sleep usleep))
-          (module-define! module 'effect-propose!
-            (lambda (type payload)
-              (unless (and (memq type '(notify write-file run session-send))
-                           (data? payload) (< (length (workspace-effects workspace)) 32))
-                (error "Invalid effect proposal or proposal limit reached"))
-              (set-workspace-effects! workspace
-                (append (workspace-effects workspace) (list (list type (copy-data payload)))))
-              (length (workspace-effects workspace)))))
+          (install-effect-bindings! workspace))
         (begin
           (install-session-bindings! module)
           (install-orchestration-bindings! orchestration)))
@@ -456,10 +494,17 @@
     (set-workspace-effects! workspace '())
     (set-workspace-stage-ops! workspace '())
     (set-workspace-actor! workspace actor)
+    (when (workspace-isolated? workspace) (install-effect-bindings! workspace))
     (let ((status (dynamic-wind
                     (lambda () #t)
                     (lambda () (evaluate-with-ports workspace code seconds output result-port))
-                    (lambda () (set-workspace-actor! workspace #f)))))
+                    (lambda ()
+                      (set-workspace-actor! workspace #f)
+                      ;; A mirror serves exactly the evaluation after it, never a later caller.
+                      (set-workspace-effect-view! workspace
+                        (match (workspace-effect-view workspace)
+                          (('fresh . view) (cons 'armed view))
+                          (_ #f)))))))
       (force-output output)
       (force-output result-port)
       (checkpoint! workspace)

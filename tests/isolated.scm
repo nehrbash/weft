@@ -11,16 +11,22 @@
 (define observed-generation #f)
 (call-with-output-file token-path (lambda (port) (display token port)))
 (chmod token-path #o600)
+(define (verify credential)
+  (if (equal? credential "good")
+      '(("participant" . "claude:iso") ("sessionId" . "s-iso") ("provider" . "claude")
+        ("credentialId" . "c-iso") ("owner" . "me"))
+      (error "Invalid participant credential")))
 (define (start!)
   (force-output)
   (set! child (primitive-fork))
   (when (zero? child)
     (catch #t
       (lambda ()
-        (serve-isolated socket-path state-path token-path
-          #:agents (lambda () '(("owner" . "isolated-fixture")
-                                ("sessions" . #((("sessionId" . "peer") ("status" . "idle"))))))
-          #:execute (lambda (type payload) (list type payload)))
+        (parameterize ((participant-verifier verify))
+          (serve-isolated socket-path state-path token-path
+            #:agents (lambda () '(("owner" . "isolated-fixture")
+                                  ("sessions" . #((("sessionId" . "peer") ("status" . "idle"))))))
+            #:execute (lambda (type payload) (list type payload))))
         (primitive-exit 0))
       (lambda args (write args (current-error-port)) (newline (current-error-port)) (primitive-exit 1))))
   (let loop ((remaining 250))
@@ -31,6 +37,7 @@
 (define (stop!)
   (when child (kill child SIGTERM) (waitpid child) (set! child #f)))
 (define (evaluate code) (remote-evaluate socket-path code))
+(define (propose code) (remote-evaluate socket-path code #:credential "good"))
 (define (value code) (call-with-input-string (assq-ref (evaluate code) 'value) read))
 (define (owner operation . args) (apply owner-request socket-path token operation args))
 (dynamic-wind
@@ -77,8 +84,10 @@
     (test-equal "owner channel never runs the Scheme reader before authentication" 'error
       (assq-ref (evaluate "WEFT-OWNER #1@0:100000000()") 'status))
     (test-equal "broker survives malformed owner request" 42 (value "(+ 20 22)"))
+    (test-equal "an anonymous proposal is refused" 'error
+      (assq-ref (evaluate "(effect-propose! 'notify \"anonymous text\")") 'status))
     (test-equal "proposal has no automatic effect" "(1)"
-      (assq-ref (evaluate "(effect-propose! 'notify \"approved text\")") 'proposals))
+      (assq-ref (propose "(effect-propose! 'notify \"approved text\")") 'proposals))
     (set! observed-generation (assq-ref (owner 'inspect) 'generation))
     (test-equal "guarded decision still requires exact content" 'error
       (assq-ref (owner 'decide-generation observed-generation 1 '(notify "different text") 'approve) 'status))
@@ -97,7 +106,7 @@
       (assq-ref (evaluate "(message-post! 'claude 'codex \"API ready\")") 'proposals))
     (test-equal "workspace direct data lookup" 17 (value "(saved-ref 'durable)"))
     (test-equal "workspace direct zone lookup" "ready" (value "(zone-ref 'status)"))
-    (evaluate "(effect-propose! 'notify \"pending across restart\")")
+    (propose "(effect-propose! 'notify \"pending across restart\")")
     (test-equal "large saved values fit through short evaluations" 'ok
       (assq-ref (evaluate "(saved-set! 'large-state (vector (make-string 80000 #\\a) (make-string 80000 #\\b)))") 'status))
     (test-equal "public evaluation retains its source limit" 'error
@@ -124,13 +133,11 @@
     (test-equal "fresh generation can reject the surviving pending proposal" 'ok
       (assq-ref (owner 'decide-generation (assq-ref (owner 'inspect) 'generation)
                       2 '(notify "pending across restart") 'reject) 'status))
-    (evaluate "(effect-propose! 'notify \"legacy manual rejection\")")
+    (propose "(effect-propose! 'notify \"legacy manual rejection\")")
     (test-equal "legacy manual rejection remains supported" 'ok
       (assq-ref (owner 'decide 3 '(notify "legacy manual rejection") 'reject) 'status))
     (test-equal "archive removes decided proposal" 'ok (assq-ref (owner 'archive 1) 'status)))
   stop!)
-(for-each (lambda (name) (delete-file (string-append directory "/" name)))
-          '("state.scm" "token" "workspace.sock.lock"))
 (system* "rm" "-rf" directory)
 (test-end "isolated")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

@@ -133,7 +133,7 @@
     (test-equal "stale stage generation is refused at the host" "stale-generation"
       (assoc-ref (json-string->scm (assq-ref (console 'stage-expect "old" 'lock) 'value)) "code"))
     ;; effect decisions
-    (let ((reply (remote-evaluate socket-path "(effect-propose! 'notify \"hello\")")))
+    (let ((reply (as-credential "good" "(effect-propose! 'notify \"hello\")")))
       (test-assert "effect proposal created" (assq-ref reply 'proposals)))
     (let* ((snap (snapshot)) (effects (assoc-ref snap "effects")) (effect (vector-ref effects 0)))
       (test-equal "effect awaits owner with exact content" "pending" (assoc-ref effect "state"))
@@ -175,7 +175,7 @@
     (for-each
       (lambda (n)
         (let ((text (format #f "race~a" n)))
-          (remote-evaluate socket-path (format #f "(effect-propose! 'notify \"~a\")" text))
+          (as-credential "good" (format #f "(effect-propose! 'notify \"~a\")" text))
           (let* ((snap (snapshot)) (workspace (assoc-ref snap "workspace"))
                  (effect (find (lambda (e) (has-payload? e text)) (vector->list (assoc-ref snap "effects"))))
                  (decision (list 'notify text))
@@ -192,7 +192,7 @@
             (test-equal (format #f "race ~a: the effect executed once" n) 1 (executions text)))))
       '(1 2 3))
     ;; a slow connector leaves the console owner responsive
-    (remote-evaluate socket-path "(effect-propose! 'notify \"slow-connector\")")
+    (as-credential "good" "(effect-propose! 'notify \"slow-connector\")")
     (let* ((snap (snapshot)) (workspace (assoc-ref snap "workspace"))
            (effect (find (lambda (e) (has-payload? e "slow-connector")) (vector->list (assoc-ref snap "effects"))))
            (decided (elapsed (lambda () (console 'decide-generation workspace (assoc-ref effect "id") '(notify "slow-connector") 'approve)))))
@@ -204,7 +204,7 @@
         (test-assert "owner unlock is fast during a slow connector" (< (car unlock-time) 1.0)))
       (test-assert "the slow connector eventually completes" (await-effect (assoc-ref effect "id") "completed")))
     ;; a graceful stop lets a short execution record its outcome before the database closes
-    (remote-evaluate socket-path "(effect-propose! 'notify \"brief-connector\")")
+    (as-credential "good" "(effect-propose! 'notify \"brief-connector\")")
     (let* ((snap (snapshot)) (workspace (assoc-ref snap "workspace"))
            (effect (find (lambda (e) (has-payload? e "brief-connector")) (vector->list (assoc-ref snap "effects")))))
       (console 'decide-generation workspace (assoc-ref effect "id") '(notify "brief-connector") 'approve)
@@ -214,7 +214,7 @@
         (effect-state (assoc-ref effect "id")))
       (test-equal "it ran exactly once" 1 (executions "brief-connector")))
     ;; a restart during execution interrupts and never replays
-    (remote-evaluate socket-path "(effect-propose! 'notify \"slow-connector-restart\")")
+    (as-credential "good" "(effect-propose! 'notify \"slow-connector-restart\")")
     (let* ((snap (snapshot)) (workspace (assoc-ref snap "workspace"))
            (effect (find (lambda (e) (has-payload? e "slow-connector-restart")) (vector->list (assoc-ref snap "effects")))))
       (console 'decide-generation workspace (assoc-ref effect "id") '(notify "slow-connector-restart") 'approve)
@@ -224,13 +224,13 @@
       (usleep 1000000)
       (test-equal "the interrupted effect was started once and never replayed" 1 (executions "slow-connector-restart")))
     ;; approval and an evaluation overlap without losing either state
-    (remote-evaluate socket-path "(effect-propose! 'notify \"slow\")")
+    (as-credential "good" "(effect-propose! 'notify \"slow\")")
     (let* ((snap (snapshot)) (workspace (assoc-ref snap "workspace"))
            (effect (find (lambda (e) (has-payload? e "slow")) (vector->list (assoc-ref snap "effects"))))
            (thread (call-with-new-thread
                      (lambda () (console 'decide-generation workspace (assoc-ref effect "id") '(notify "slow") 'approve)))))
       (usleep 150000)
-      (remote-evaluate socket-path "(begin (zone-set! 'overlap 'text \"y\") (effect-propose! 'notify \"later\"))")
+      (as-credential "good" "(begin (zone-set! 'overlap 'text \"y\") (effect-propose! 'notify \"later\"))")
       (join-thread thread)
       (await-effect (assoc-ref effect "id") "completed")
       (let ((effects (vector->list (assoc-ref (snapshot) "effects"))))
@@ -267,7 +267,7 @@
     ;; effect changes alone move the snapshot revision the console polls on
     (let* ((baseline (snapshot)) (generation (assoc-ref baseline "generation"))
            (revision (assoc-ref baseline "revision")))
-      (remote-evaluate socket-path "(effect-propose! 'notify \"visible\")")
+      (as-credential "good" "(effect-propose! 'notify \"visible\")")
       (let* ((after (snapshot)) (effect (find (lambda (e) (has-payload? e "visible"))
                                               (vector->list (assoc-ref after "effects")))))
         (test-equal "a proposal alone keeps the generation" generation (assoc-ref after "generation"))
@@ -299,7 +299,7 @@
            (generation (assoc-ref baseline "generation")) (revision (assoc-ref baseline "revision")))
       (test-assert "an unchanged poll is reported unchanged"
         (assoc-ref (result (bridge `(("generation" . ,generation) ("revision" . ,revision)))) "unchanged"))
-      (remote-evaluate socket-path "(effect-propose! 'notify \"polled\")")
+      (as-credential "good" "(effect-propose! 'notify \"polled\")")
       (let ((changed (result (bridge `(("generation" . ,generation) ("revision" . ,revision))))))
         (test-assert "a proposal alone makes the poll return a full newer snapshot"
           (and (not (assoc-ref changed "unchanged")) (> (assoc-ref changed "revision") revision)
@@ -317,17 +317,17 @@
            (pending-count (lambda () (length (filter (lambda (e) (equal? "pending" (assoc-ref e "state")))
                                                       (vector->list (assoc-ref (snapshot) "effects")))))))
       (let ((before (pending-count)))
-        (test-equal "a first large proposal fits the budget" 'ok (assq-ref (remote-evaluate socket-path (large 1)) 'status))
-        (let ((refused (remote-evaluate socket-path (large 2))))
+        (test-equal "a first large proposal fits the budget" 'ok (assq-ref (as-credential "good" (large 1)) 'status))
+        (let ((refused (as-credential "good" (large 2))))
           (test-equal "a second large proposal is refused" 'error (assq-ref refused 'status))
           (test-assert "the refusal names the effect budget" (string-contains (assq-ref refused 'value) "budget")))
         (test-equal "a batch of large proposals is refused as a whole" 'error
-          (assq-ref (remote-evaluate socket-path (string-append "(begin " (large 3) (large 4) ")")) 'status))
+          (assq-ref (as-credential "good" (string-append "(begin " (large 3) (large 4) ")")) 'status))
         (test-equal "refusals created no proposals" (+ before 1) (pending-count))
         (test-assert "the live snapshot stays under the transport frame"
           (< (string-length (assq-ref (console 'stage-snapshot) 'value)) 1048576))
         (test-equal "a small proposal still works" 'ok
-          (assq-ref (remote-evaluate socket-path "(effect-propose! 'notify \"tiny\")") 'status))
+          (assq-ref (as-credential "good" "(effect-propose! 'notify \"tiny\")") 'status))
         (let* ((snap (snapshot))
                (big (find (lambda (e) (has-payload? e "never-written-1")) (vector->list (assoc-ref snap "effects")))))
           (test-equal "the owner can reject the large one" 'ok
@@ -338,13 +338,13 @@
             (test-equal "decided history is summarized" "rejected" (assoc-ref summary "state"))
             (test-assert "a summary carries no payload" (not (assoc-ref summary "payload"))))
           (test-equal "capacity returns after the decision" 'ok
-            (assq-ref (remote-evaluate socket-path (large 5)) 'status)))))
+            (assq-ref (as-credential "good" (large 5)) 'status)))))
     ;; quote- and backslash-heavy payloads are budgeted by their outer-frame size
     (let* ((snap (snapshot))
            (leftover (find (lambda (e) (has-payload? e "never-written-5")) (vector->list (assoc-ref snap "effects"))))
            (heavy (lambda (n) (list->string (map (lambda (i) (if (even? i) #\" #\\)) (iota n)))))
            (propose (lambda (n label)
-                      (assq-ref (remote-evaluate socket-path
+                      (assq-ref (as-credential "good"
                                   (format #f "(effect-propose! 'write-file (list \"/tmp/weft-heavy-~a\" ~s))" label (heavy n)))
                                 'status))))
       (console 'decide-generation (assoc-ref snap "workspace") (assoc-ref leftover "id")

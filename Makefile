@@ -28,6 +28,8 @@ check: build
 	guile --no-auto-compile -L modules tests/stage-runtime.scm
 	guile --no-auto-compile -L modules tests/stage-isolated.scm
 	guile --no-auto-compile -L modules tests/stage-integration.scm
+	guile --no-auto-compile -L modules tests/effect-outcomes.scm
+	guile --no-auto-compile -L modules tests/effect-integration.scm
 	guile --no-auto-compile -L modules tests/console.scm
 	guile --no-auto-compile -L modules tests/console-identity.scm
 	guile --no-auto-compile -L modules tests/console-mcp.scm

@@ -95,8 +95,11 @@
     (mkdir (string-append directory "/weft") #o700)
     (let* ((previous (string-append directory "/weft/room.scm"))
            (pending (string-append directory "/weft/workspace.scm.migrating"))
-           (snapshot '((version . 1) (next . 1) (saved (migrated . (quote 37)))
-                       (zones) (advice) (effects))))
+           (snapshot '((version . 1) (next . 3) (saved (migrated . (quote 37)))
+                       (zones) (advice)
+                       (effects
+                         (1 (state . pending) (type . notify) (payload . "CLI decision test") (receipt . #f))
+                         (2 (state . pending) (type . notify) (payload . "Legacy rejection") (receipt . #f))))))
       (write-state! previous snapshot)
       (test-assert "migration fixture has committed WAL data"
         (positive? (stat:size (stat (string-append previous "-wal")))))
@@ -127,7 +130,8 @@
     (let* ((view (cdr (run '("owner" "view"))))
            (generation (assoc-ref view "generation")))
       (test-assert "owner view reports broker generation" (and (string? generation) (string-prefix? "workspace-" generation)))
-      (evaluate "workspace-eval" "(effect-propose! 'notify \"CLI decision test\")")
+      (test-equal "anonymous CLI cannot submit an unattributed effect" 1
+        (car (run '("workspace-eval" "(effect-propose! 'notify \"Anonymous proposal\")"))))
       (test-equal "guarded CLI rejects stale generation" 1
         (car (run '("owner" "reject" "--generation" "stale" "1" "(notify \"CLI decision test\")"))))
       (test-equal "guarded CLI rejects altered payload" 1
@@ -136,7 +140,6 @@
         (car (run (list "owner" "reject" "--generation" generation "1" "(notify \"CLI decision test\")"))))
       (test-equal "guarded CLI decision is single use" 1
         (car (run (list "owner" "reject" "--generation" generation "1" "(notify \"CLI decision test\")"))))
-      (evaluate "workspace-eval" "(effect-propose! 'notify \"Legacy rejection\")")
       (test-equal "legacy manual reject remains compatible" 0
         (car (run '("owner" "reject" "2" "(notify \"Legacy rejection\")")))))
     (bridge "connect-workspace")
