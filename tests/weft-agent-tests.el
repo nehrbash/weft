@@ -127,6 +127,24 @@
       (should (equal weft-agent--records records))
       (should (= (file-modes weft-agent-state-file) #o600)))))
 
+(ert-deftest weft-agent-state-unicode-does-not-prompt ()
+  (weft-agent-test--with-state
+    (let ((records '(((target . "codex") (session . "owner/unicode")
+                      (directory . "/tmp/") (name . "Codex · café — 日本語")))))
+      (cl-letf (((symbol-function 'select-safe-coding-system-interactively)
+                 (lambda (&rest _) (ert-fail "Tab persistence requested an encoding"))))
+        (let ((coding-system-for-write 'us-ascii))
+          (weft-agent--write-records records)))
+      (weft-agent--read)
+      (should (equal weft-agent--records records)))))
+
+(ert-deftest weft-agent-autosave-defers-in-minibuffer ()
+  (let ((weft-agent-mode t))
+    (cl-letf (((symbol-function 'minibuffer-depth) (lambda () 1))
+              ((symbol-function 'weft-agent-save)
+               (lambda () (ert-fail "Autosave entered an active minibuffer"))))
+      (weft-agent--save-safely))))
+
 (ert-deftest weft-agent-invalid-state-is-preserved ()
   (weft-agent-test--with-state
     (with-temp-file weft-agent-state-file (insert "[{\"target\":42}]"))

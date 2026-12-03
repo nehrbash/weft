@@ -281,7 +281,7 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
       (setq weft-agent--records records))))
 
 (defun weft-agent--save-safely ()
-  (when weft-agent-mode
+  (when (and weft-agent-mode (zerop (minibuffer-depth)))
     (condition-case error
         (weft-agent-save)
       (error (message "Weft tabs: %s" (error-message-string error))))))
@@ -303,7 +303,9 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
       (unwind-protect
           (progn
             (set-file-modes temporary #o600)
-            (with-temp-file temporary (insert text "\n"))
+            (let ((coding-system-for-write 'utf-8-unix))
+              (with-temp-file temporary
+                (insert (decode-coding-string text 'utf-8-unix) "\n")))
             (rename-file temporary weft-agent-state-file t))
         (when (file-exists-p temporary) (delete-file temporary))))))
 
