@@ -4,7 +4,7 @@
   #:use-module (weft acp-transport)
   #:use-module (weft state)
   #:use-module (srfi srfi-1)
-  #:export (serve-workspace remote-evaluate))
+  #:export (serve-workspace remote-evaluate remote-agent-list))
 
 (define (evaluate-request workspace request)
   (catch #t
@@ -21,10 +21,24 @@
     (lambda args '((error . "Invalid evaluation request")))))
 
 (define* (serve-workspace path #:key (initialize (lambda (module) #t)) state-file isolated?
-                          external-persistence? evaluator (finalize (lambda () #t)))
+                          external-persistence? evaluator agents (finalize (lambda () #t)))
   "Serve a live Guile workspace through the Rust transport."
   (let ((transport #f) (workspace #f) (stop-agents #f)
+        (agents (or agents
+                    (and (not (or isolated? evaluator))
+                         (let ((socket (agent-socket-path path)))
+                           (lambda () (agent-request '(("op" . "sessions")) socket))))))
         (stopping? #f) (failure #f) (handlers '()))
+    (define (dispatch request)
+      (if (equal? "agents" (assoc-ref request "operation"))
+          (catch #t
+            (lambda ()
+              (unless (and agents (= 1 (length request)))
+                (error "Agent discovery unavailable or unexpected arguments"))
+              `((result . ,(agents))))
+            (lambda (key . args)
+              `((error . ,(format #f "Agent discovery failed: ~s ~s" key args)))))
+          (evaluate-request workspace request)))
     (dynamic-wind
       (lambda () #t)
       (lambda ()
@@ -55,7 +69,7 @@
                 (when (eof-object? request) (error "Workspace transport stopped"))
                 (transport-write transport
                   `((id . ,(assoc-ref request "id"))
-                    (response . ,(evaluate-request workspace (assoc-ref request "request")))))))
+                    (response . ,(dispatch (assoc-ref request "request")))))))
             (unless (procedure? workspace) (workspace-tick! workspace))
             (loop)))
         (when failure (error "Agent transport stopped" failure)))
@@ -66,6 +80,12 @@
         (when stop-agents (stop-agents))
         (when (and workspace (not (procedure? workspace))) (workspace-close workspace))
         (finalize)))))
+
+(define (remote-agent-list path)
+  "List hosted agents through the connected workspace's broker."
+  (let ((reply (transport-request path '((operation . "agents")) #:seconds 20)))
+    (or (assoc-ref reply "result")
+        (error (assoc-ref reply "error")))))
 
 (define* (remote-evaluate path code #:key (seconds 30))
   "Evaluate in a shared workspace; disconnecting retains its state and jobs."

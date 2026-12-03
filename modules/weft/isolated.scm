@@ -70,7 +70,7 @@
                          (arguments . ,(encode-data arguments)))))))
 
 (define* (serve-isolated socket state-file token-file #:key
-                          (execute execute-effect))
+                          agents (execute execute-effect))
   "Serve isolated Scheme with host-owned, single-use effect approvals."
   (let* ((snapshot (or (read-state state-file)
                        '((version . 1) (next . 1) (saved) (zones) (advice) (effects))))
@@ -232,7 +232,7 @@
       (lambda ()
         (start!)
         (save!)
-        (serve-workspace socket #:evaluator evaluate))
+        (serve-workspace socket #:evaluator evaluate #:agents agents))
       (lambda ()
         (jobs-close manager)
         ((@ (weft database) database-close!) state-file)

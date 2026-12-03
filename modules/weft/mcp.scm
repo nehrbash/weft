@@ -31,6 +31,13 @@
        (every (lambda (entry)
                 (and (pair? entry) (string? (car entry)))) value)))
 
+(define %agent-tool
+  '((name . "agent-list")
+    (description . "List hosted agents in this connection's workspace. Returns session and owner IDs, provider, cwd, title, and active/idle/retained status. Retained sessions are saved history, not running agents. No workspace argument or manual registration is needed.")
+    (inputSchema (type . "object") (properties . ()) (additionalProperties . #f))
+    (annotations (readOnlyHint . #t) (destructiveHint . #f)
+                 (idempotentHint . #t) (openWorldHint . #f))))
+
 (define (rpc-error id code message)
   `((jsonrpc . "2.0") (id . ,id)
     (error (code . ,code) (message . ,message))))
@@ -50,7 +57,7 @@
         (if (assq-ref evaluation 'truncated) "\n[truncated]" ""))))
 
 (define* (serve-mcp input output #:key (initialize (lambda (module) #t))
-                    (evaluate #f) isolated?)
+                    (evaluate #f) agents isolated?)
   "Serve MCP using an owned workspace or an externally owned EVALUATE callback."
   (define workspace (and (not evaluate) (make-workspace #:initialize initialize)))
   (define run (or evaluate (lambda (code seconds)
@@ -127,7 +134,23 @@
        ((equal? method "tools/list")
         (result id `((tools . ,(list->vector
                                  (cons (acons 'description description (alist-delete 'description %tool))
-                                       (map tool-json (workspace-tools))))))))
+                                       (append (if agents (list %agent-tool) '())
+                                               (map tool-json (workspace-tools)))))))))
+       ((and agents (equal? method "tools/call")
+             (equal? (assoc-ref params "name") "agent-list"))
+        (let ((arguments (if (assoc "arguments" params) (assoc-ref params "arguments") '())))
+          (if (not (null? arguments))
+              (rpc-error id -32602 "agent-list takes no arguments; scope comes from the connection")
+              (result id
+                (catch #t
+                  (lambda ()
+                    (let ((data (agents)))
+                      `((content . ,(vector `((type . "text") (text . ,(scm->json-string data)))))
+                        (structuredContent . ,data) (isError . #f))))
+                  (lambda (key . args)
+                    `((content . ,(vector `((type . "text")
+                                           (text . ,(format #f "Agent discovery failed: ~s ~s" key args)))))
+                      (isError . #t))))))))
        ((and (equal? method "tools/call")
              (not (equal? (assoc-ref params "name") "evaluate")))
         (let ((name (assoc-ref params "name"))
@@ -181,7 +204,7 @@
             (loop)))))
     (lambda () (when workspace (workspace-close workspace)))))
 
-(define* (serve-stdio #:key (initialize (lambda (module) #t)) (evaluate #f) isolated?)
+(define* (serve-stdio #:key (initialize (lambda (module) #t)) (evaluate #f) agents isolated?)
   "Serve MCP on standard I/O, isolating protocol descriptors from child processes."
   ;; Child processes must not read requests or write into the protocol stream.
   (let* ((input (fdopen (dup 0) "r"))
@@ -194,7 +217,8 @@
         (fcntl output F_SETFD FD_CLOEXEC)
         (dup2 (fileno null) 0)
         (dup2 2 1)
-        (serve-mcp input output #:initialize initialize #:evaluate evaluate #:isolated? isolated?))
+        (serve-mcp input output #:initialize initialize #:evaluate evaluate
+                   #:agents agents #:isolated? isolated?))
       (lambda ()
         (close-port null)
         (close-port input)

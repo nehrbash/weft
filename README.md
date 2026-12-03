@@ -142,7 +142,17 @@ The trusted endpoint discovers existing native sessions without starting turns:
 `source`, `pid`, `name`, `cwd`, `status`, `updated-at`, `note`, `request`, `reply`,
 `request-at`, `reply-at`, `turn`, `association`, and `transcript`.
 Metadata-only selections skip transcripts. A direct Codex lookup reads one thread.
-`agent-list` separately lists Weft's registered agents.
+The `agent-list` MCP tool takes `{}` and returns hosted sessions from the
+connected workspace's broker. Both `weft connect` and `weft connect-workspace`
+expose it; the isolated endpoint uses its configured host broker without giving
+the Scheme worker access to that broker. Results include `owner`, `sessions`,
+and each session's identity, provider, directory, title and status. `active`
+means a turn is running, `idle` means loaded without a running turn, and
+`retained` means saved history. Broker failures are tool errors, not empty lists.
+Workspace selection belongs to connection setup, not tool arguments.
+
+The trusted Scheme procedure `(agent-list)` separately lists named headless
+agent registrations; use the MCP tool for automatically hosted conversations.
 
 `session-changes` returns `changed`, `removed`, `warnings`, and a new `cursor`.
 The first call returns a baseline; subsequent calls compare the selected fields

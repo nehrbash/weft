@@ -74,6 +74,7 @@
       (limits . "Results are bounded. Evaluation accepts a deadline up to 50 seconds. Retain large values and retrieve summaries."))
     (if (workspace-isolated? workspace)
         '((authority . "Restricted Scheme in a Bubblewrap worker: no home directory or host network. The trusted maintenance endpoint is separate and has local-user authority.")
+          (agents . "Call the agent-list MCP tool with {} to discover hosted conversations in this workspace. The connection supplies the scope. Results distinguish active turns, idle sessions and retained history. This read-only host operation does not grant the Scheme worker broker access.")
           (effects . "effect-propose! takes notify/write-file/run/session-send and a payload. Notify takes text; write-file takes (absolute-path text) and creates a new file; run takes (absolute-cwd argv); session-send takes (target prompt), where target is an ACP buffer name or codex:THREAD-ID. The owner reviews exact content in weft-console. A proposal is not permission and does not execute automatically.")
           (recovery . "The workspace broker saves explicit definitions, values and zones. Ordinary definitions last until worker restart. Approvals are single-use; interrupted effects are never automatically replayed."))
         '((authority . "Trusted local-user REPL. It is not protected by the isolated workspace's approval gate.")

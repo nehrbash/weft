@@ -39,6 +39,8 @@
   (lambda ()
     (start!)
     (test-equal "socket private" #o600 (stat:perms (stat path)))
+    (test-equal "agent discovery uses this daemon's broker" #()
+      (assoc-ref (remote-agent-list path) "sessions"))
     (test-equal "initializer available" "42"
       (assq-ref (remote-evaluate path "initialized") 'value))
     (set! initial (remote-evaluate path "(define shared 9) shared"))

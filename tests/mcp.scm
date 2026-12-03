@@ -45,6 +45,50 @@
 (test-begin "weft")
 (define runner
   (test-runner-current))
+(define (agent-api agents method params)
+  (let ((output (open-output-string)))
+    (serve-mcp
+      (open-input-string
+        (string-append
+          (scm->json-string '((jsonrpc . "2.0") (id . 1) (method . "initialize"))) "\n"
+          (scm->json-string `((jsonrpc . "2.0") (id . 2) (method . ,method) (params . ,params))) "\n"))
+      output #:isolated? #t #:agents agents
+      #:evaluate (lambda _ (error "Agent discovery must not evaluate Scheme")))
+    (call-with-input-string (get-output-string output)
+      (lambda (input) (read-line input) (json-string->scm (read-line input))))))
+(define agents-fixture
+  '(("owner" . "workspace-a")
+    ("sessions" . #((("sessionId" . "a") ("status" . "active"))
+                    (("sessionId" . "b") ("status" . "idle"))
+                    (("sessionId" . "c") ("status" . "retained"))))))
+(test-equal "MCP agent discovery preserves idle and retained sessions"
+  '(("a" "active") ("b" "idle") ("c" "retained"))
+  (map (lambda (row) (list (assoc-ref row "sessionId") (assoc-ref row "status")))
+   (vector->list (assoc-ref (assoc-ref (assoc-ref
+    (agent-api (lambda () agents-fixture) "tools/call" '((name . "agent-list") (arguments)))
+    "result") "structuredContent") "sessions"))))
+(test-equal "MCP agent discovery uses the connection's callback" "workspace-b"
+  (assoc-ref (assoc-ref (assoc-ref
+    (agent-api (lambda () '(("owner" . "workspace-b") ("sessions" . #())))
+               "tools/call" '((name . "agent-list"))) "result") "structuredContent") "owner"))
+(for-each
+  (lambda (arguments)
+    (test-equal "agent discovery rejects caller-supplied scope and invalid arguments" -32602
+      (assoc-ref (assoc-ref
+        (agent-api (lambda () (error "Must not run")) "tools/call"
+                   `((name . "agent-list") (arguments . ,arguments))) "error") "code")))
+  '(((workspace . "other")) ((socket . "/other")) #() #f))
+(test-equal "broker failure is a tool error, not an empty agent list" #t
+  (assoc-ref (assoc-ref
+    (agent-api (lambda () (error "Broker unavailable")) "tools/call" '((name . "agent-list")))
+    "result") "isError"))
+(let* ((tools (assoc-ref (assoc-ref
+                (agent-api (lambda () agents-fixture) "tools/list" '()) "result") "tools"))
+       (tool (vector-ref tools 1)))
+  (test-equal "isolated MCP advertises agent discovery" "agent-list" (assoc-ref tool "name"))
+  (test-equal "agent discovery is read-only" #t (assoc-ref (assoc-ref tool "annotations") "readOnlyHint"))
+  (test-equal "agent discovery has no workspace input" '()
+    (assoc-ref (assoc-ref tool "inputSchema") "properties")))
 (test-equal "requires initialization" -32002
             (assoc-ref (assoc-ref (request "tools/list"
                                            '()) "error") "code"))
@@ -304,6 +348,10 @@
       (set! first (bridge))
       (set! server first)
       (request "initialize" '())
+      (test-equal "stdio bridge discovers its daemon's hosted sessions" #()
+        (assoc-ref (assoc-ref (assoc-ref
+          (request "tools/call" '((name . "agent-list") (arguments)))
+          "result") "structuredContent") "sessions"))
       (let ((initial (evaluate "(define shared-counter 12) shared-counter")))
         (set! second (bridge))
         (set! server second)

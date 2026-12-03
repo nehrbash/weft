@@ -18,6 +18,8 @@
     (catch #t
       (lambda ()
         (serve-isolated socket-path state-path token-path
+          #:agents (lambda () '(("owner" . "isolated-fixture")
+                                ("sessions" . #((("sessionId" . "peer") ("status" . "idle"))))))
           #:execute (lambda (type payload) (list type payload)))
         (primitive-exit 0))
       (lambda args (write args (current-error-port)) (newline (current-error-port)) (primitive-exit 1))))
@@ -35,6 +37,11 @@
   start!
   (lambda ()
     (test-equal "isolated evaluation" 42 (value "(+ 20 22)"))
+    (let ((agents (remote-agent-list socket-path)))
+      (test-equal "isolated host exposes its configured broker" "isolated-fixture"
+        (assoc-ref agents "owner"))
+      (test-equal "isolated discovery includes idle hosted peers" "idle"
+        (assoc-ref (vector-ref (assoc-ref agents "sessions") 0) "status")))
     (test-equal "broker-managed workspace advertises durable recovery" 'snapshot
       (value "(assq-ref (workspace-state) 'persistence)"))
     (value "(saved-set! 'stock 20)")

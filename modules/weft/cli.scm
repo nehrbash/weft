@@ -73,7 +73,9 @@
         (lambda () #t)
         (lambda ()
           (flock lock (logior LOCK_EX LOCK_NB))
-          (serve-isolated (isolated-socket) (migrate-workspace-state!) (owner-token-file)))
+          (let ((broker (agent-socket-path (default-socket-path))))
+            (serve-isolated (isolated-socket) (migrate-workspace-state!) (owner-token-file)
+              #:agents (lambda () (agent-request '(("op" . "sessions")) broker)))))
         (lambda () (close-port lock))))))
 
 (define (owner operation arguments)
@@ -260,7 +262,8 @@
 (define* (main args #:key (initialize (lambda (module) #t)))
   "Run standalone MCP, a shared daemon, a bridge, or one Scheme evaluation."
   (define* (connect path #:optional isolated?)
-    (serve-stdio #:isolated? isolated? #:evaluate
+    (serve-stdio #:isolated? isolated?
+                 #:agents (lambda () (remote-agent-list path)) #:evaluate
                  (lambda (code seconds)
                    (remote-evaluate path code #:seconds seconds))))
   (define (evaluate path code)
