@@ -263,7 +263,11 @@
   "Run standalone MCP, a shared daemon, a bridge, or one Scheme evaluation."
   (define* (connect path #:optional isolated?)
     (serve-stdio #:isolated? isolated?
-                 #:agents (lambda () (remote-agent-list path)) #:evaluate
+                 #:agents (if isolated?
+                              (lambda () (remote-agent-list path))
+                              (let ((broker (agent-socket-path path)))
+                                (lambda () (agent-request '(("op" . "sessions")) broker))))
+                 #:evaluate
                  (lambda (code seconds)
                    (remote-evaluate path code #:seconds seconds))))
   (define (evaluate path code)
