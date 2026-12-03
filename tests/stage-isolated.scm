@@ -151,6 +151,46 @@
         (assq-ref (evaluate "(stage-emit! 'btn)") 'status))
       (test-assert "the existing image and publish APIs still work beside emit"
         (eq? 'ok (assq-ref (evaluate "(stage-publish! 'after 'text \"still here\")") 'status))))
+    (let ((gi-value (lambda () (assoc-ref (assoc-ref (zone-of (snapshot) "gi") "inputs") "value")))
+          (out (lambda (reply) (assq-ref reply 'output))))
+      (test-assert "an anonymous caller cannot publish a graph"
+        (let ((reply (anonymous "(stage-publish! 'anon 'graph '((nodes ((id . \"a\")))))")))
+          (and (eq? 'error (assq-ref reply 'status)) (not (zone-of (snapshot) "anon")))))
+      (test-assert "a malformed graph is a reported failure and publishes nothing"
+        (let ((reply (evaluate "(stage-publish! 'bad 'graph '((nodes ((id . \"a\")) ((id . \"a\")))))")))
+          (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "invalid-data")
+               (not (zone-of (snapshot) "bad")))))
+      (test-equal "a verified participant publishes a graph" 'ok
+        (assq-ref (evaluate "(stage-publish! 'gr 'graph '((nodes ((id . \"a\") (label . \"Alpha\")) ((id . \"b\"))) (edges ((from . \"a\") (to . \"b\")) ((from . \"a\") (to . \"a\")))))") 'status))
+      (test-equal "with the verified participant as author" "claude:abc" (assoc-ref (zone-of (snapshot) "gr") "participant"))
+      (test-equal "labels are normalized" '("Alpha" "b")
+        (map (lambda (n) (assoc-ref n "label")) (vector->list (assoc-ref (assoc-ref (zone-of (snapshot) "gr") "data") "nodes"))))
+      (evaluate "(stage-publish! 'gi 'inspector '((entries)))")
+      (test-assert "the owner wires graph node to an inspector"
+        (assoc-ref (stage 'connect (assoc-ref (assoc-ref (snapshot) "control") "epoch") "r-node" "gr" "node" "gi" "value") "ok"))
+      (test-assert "the writer selects a node by id"
+        (eq? 'ok (assq-ref (evaluate "(stage-emit! 'gr 'selection \"a\")") 'status)))
+      (test-equal "the inspector receives the derived record" '("a" "Alpha" 1 2)
+        (map (lambda (k) (assoc-ref (gi-value) k)) '("id" "label" "in_degree" "out_degree")))
+      (test-assert "an unknown node id is refused and changes nothing"
+        (let ((reply (evaluate "(stage-emit! 'gr 'selection \"nope\")")))
+          (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "invalid-port")
+               (equal? "a" (assoc-ref (gi-value) "id")))))
+      (test-assert "an index is not a node id"
+        (eq? 'error (assq-ref (evaluate "(stage-emit! 'gr 'selection 1)") 'status)))
+      (test-assert "the derived node output is not emittable"
+        (let ((reply (evaluate "(stage-emit! 'gr 'node '((id . \"b\")))")))
+          (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "invalid-port"))))
+      (test-assert "an anonymous caller cannot emit"
+        (let ((reply (anonymous "(stage-emit! 'gr 'selection \"b\")")))
+          (and (eq? 'error (assq-ref reply 'status)) (equal? "a" (assoc-ref (gi-value) "id")))))
+      (test-assert "a verified non-writer cannot emit"
+        (let ((reply (as-other "(stage-emit! 'gr 'selection \"b\")")))
+          (and (eq? 'error (assq-ref reply 'status)) (equal? "a" (assoc-ref (gi-value) "id")))))
+      (test-assert "republishing changed content clears the selection and the inspector value"
+        (begin (evaluate "(stage-publish! 'gr 'graph '((nodes ((id . \"a\")) ((id . \"b\")))))")
+               (and (not (assoc "selection" (assoc-ref (zone-of (snapshot) "gr") "outputs")))
+                    (not (assoc "value" (assoc-ref (zone-of (snapshot) "gi") "inputs")))))))
     (let ((envelope (lambda (connection operation . arguments)
                       (remote-evaluate socket-path
                         (string-append "WEFT-OWNER "

@@ -169,6 +169,24 @@ rows or columns clears its selection and the derived row output, and the
 delivered value downstream; the same index is never reinterpreted as a fresh
 selection.
 
+A `graph` zone is semantic data; the viewer owns layout:
+`{nodes: [{id, label?}], edges: [{from, to, label?}]}`. At most 64 nodes and 128
+edges. A node `id` is 1..64 characters of letters, digits and `-_.:/`, unique in
+the graph; a node `label` is 1..64 characters (default the id); an edge `label` is
+0..64 characters (default empty). Edge ends must be node ids, at most four edges
+may share an ordered pair (self-loops included), and any other key (groups,
+coordinates, neighbors) is refused `invalid-data`. Omitted `nodes` or `edges` mean
+empty; when supplied they must be arrays, so false, null and scalars are refused. Normalized data always carries `label` on every node and edge.
+
+A graph's `selection` output is a node id and must name a current node; an index
+or unknown id is refused `invalid-port` (a non-string says the selection must be a node id string). Its derived `node` output is the flat
+record `{id, label, in_degree, out_degree}` (parallel edges and each self-loop
+count), so `graph.node -> inspector.value` and compatible forms connect; `node`
+is not directly emittable. Any change to graph content (labels, edges, node set
+or order) clears `selection`, `node` and the downstream values those routes
+supplied; an identical republish keeps them. Stable ids do not promise selection
+retention across edits.
+
 A route whose field schemas stop matching after a content change stays in the
 route list but is inactive with a reason, and reactivates once compatible.
 Invalidating a route deletes only the inputs it provided.

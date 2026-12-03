@@ -270,6 +270,67 @@
       (fail 'invalid-data "job state must be one of ~a" job-states))
     fields))
 
+;; Graph data is semantic: the viewer owns layout. Limits keep a snapshot and a drawing bounded.
+(define graph-node-limit 64)
+(define graph-edge-limit 128)
+(define graph-parallel-limit 4)
+(define graph-text-limit 64)
+
+(define (graph-id value what)
+  (let ((id (identifier value what)))
+    (unless (<= (string-length id) graph-text-limit)
+      (fail 'invalid-data "~a must be at most ~a characters" what graph-text-limit))
+    id))
+
+(define (graph-items value what limit)
+  (let ((items (->items value what)))
+    (unless (<= (length items) limit) (fail 'invalid-data "graph allows at most ~a ~a" limit what))
+    items))
+
+(define (graph-field fields key limit)
+  (let ((entry (assoc key fields)))
+    (if entry (graph-items (cdr entry) key limit) '())))
+
+(define (normalize-graph data)
+  (let* ((fields (if (null? data)
+                     '()
+                     (record-fields data `(("nodes" #f ,(lambda (v what) v)) ("edges" #f ,(lambda (v what) v))) "graph")))
+         (nodes (map (lambda (n)
+                       (let* ((f (record-fields n `(("id" #t ,graph-id) ("label" #f ,(text-limit graph-text-limit))) "graph node"))
+                              (id (assoc-ref f "id")) (label (or (assoc-ref f "label") id)))
+                         (when (string-null? label) (fail 'invalid-data "graph node ~a label must not be empty" id))
+                         `(("id" . ,id) ("label" . ,label))))
+                     (graph-field fields "nodes" graph-node-limit)))
+         (ids (map (lambda (n) (assoc-ref n "id")) nodes))
+         (edges (map (lambda (e)
+                       (let ((f (record-fields e `(("from" #t ,graph-id) ("to" #t ,graph-id) ("label" #f ,(text-limit graph-text-limit))) "graph edge")))
+                         (for-each (lambda (end)
+                                     (unless (member (assoc-ref f end) ids)
+                                       (fail 'invalid-data "graph edge ~a references unknown node ~a" end (assoc-ref f end))))
+                                   '("from" "to"))
+                         `(("from" . ,(assoc-ref f "from")) ("to" . ,(assoc-ref f "to")) ("label" . ,(or (assoc-ref f "label") "")))))
+                     (graph-field fields "edges" graph-edge-limit))))
+    (unless (= (length ids) (length (delete-duplicates ids)))
+      (fail 'invalid-data "graph node ids must be unique"))
+    (for-each (lambda (e)
+                (let ((pair (cons (assoc-ref e "from") (assoc-ref e "to"))))
+                  (when (> (count (lambda (x) (and (equal? (assoc-ref x "from") (car pair)) (equal? (assoc-ref x "to") (cdr pair)))) edges)
+                           graph-parallel-limit)
+                    (fail 'invalid-data "graph allows at most ~a edges from ~a to ~a" graph-parallel-limit (car pair) (cdr pair)))))
+              edges)
+    (check-size `(("nodes" . ,(list->vector nodes)) ("edges" . ,(list->vector edges))) "graph")))
+
+(define (graph-node zone id)
+  (find (lambda (n) (equal? id (assoc-ref n "id"))) (vector->list (assoc-ref (assq-ref zone 'data) "nodes"))))
+
+(define (graph-degree zone id end)
+  (count (lambda (e) (equal? id (assoc-ref e end))) (vector->list (assoc-ref (assq-ref zone 'data) "edges"))))
+
+(define (graph-node-record zone id)
+  (let ((node (graph-node zone id)))
+    `(("id" . ,id) ("label" . ,(assoc-ref node "label"))
+      ("in_degree" . ,(graph-degree zone id "to")) ("out_degree" . ,(graph-degree zone id "from")))))
+
 (define (normalize-controls data)
   (let* ((normalized ((records-normalizer "buttons" `(("id" #t ,(lambda (v w) (identifier v w))) ("label" #f ,(text-limit 64))) 8 "controls") data))
          (ids (map (lambda (b) (assoc-ref b "id")) (vector->list (assoc-ref normalized "buttons")))))
@@ -348,7 +409,7 @@
   (make-kind name 'supported description schema ports normalize))
 
 (define unsupported-media
-  '(map graph audio video pdf terminal canvas shader patcher page))
+  '(map audio video pdf terminal canvas shader patcher page))
 
 (define kinds
   (append
@@ -385,6 +446,9 @@
       (supported 'chart "Bars of up to 64 labelled numbers; the renderer paginates them."
                  "{series: [{label, value: number}]}" '()
                  (records-normalizer "series" `(("label" #t ,(text-limit 128)) ("value" #t ,number-value)) 64 "chart"))
+      (supported 'graph "A directed graph; the viewer lays it out. Selecting a node emits its id on selection and the node as a record on node."
+                 "{nodes: [{id, label?}], edges: [{from, to, label?}]}; at most 64 nodes and 128 edges; id is 1..64 characters of letters, digits and -_.:/ and unique; label is 1..64 characters (default the id) on a node and 0..64 on an edge (default empty); edge ends must be node ids; at most 4 edges per ordered pair, self-loops included; no other keys"
+                 '(("selection" "out" "string") ("node" "out" "record")) normalize-graph)
       (supported 'inspector "Key/value pairs for inspecting an object; at most 200. A record arriving on port value replaces the shown entries."
                  "{entries: [{key, value}]}" '(("value" "in" "record")) (records-normalizer "entries" pairs-spec 200 "inspector"))
       (supported 'wiring "Key/value pairs describing connections; at most 200."
@@ -472,6 +536,9 @@
                (vector->list (assoc-ref (assq-ref zone 'data) "fields")))))
     ((table)
      (and (equal? name "row") (map (lambda (c) (list c "any" #t '())) (table-columns zone))))
+    ((graph)
+     (and (equal? name "node")
+          '(("id" "text" #t ()) ("label" "text" #t ()) ("in_degree" "integer" #t ()) ("out_degree" "integer" #t ()))))
     (else #f)))
 
 (define (port-unavailable zone name direction)
@@ -550,6 +617,10 @@
          (unless (and (string? value)
                       (find (lambda (b) (equal? value (assoc-ref b "id"))) (vector->list (assoc-ref (assq-ref zone 'data) "buttons"))))
            (fail 'invalid-port "controls zone has no button ~s" value))
+         value)
+        ((and (equal? type "string") (eq? 'graph (zone-kind zone)) (equal? port "selection"))
+         (unless (string? value) (fail 'invalid-port "graph selection must be a node id string"))
+         (unless (graph-node zone value) (fail 'invalid-port "graph has no node ~s" value))
          value)
         ((equal? type "string") (if (string? value) (scalar value port) (fail 'invalid-port "port ~a expects a string" port)))
         ((equal? type "number") (if (and (real? value) (finite? value)) value (fail 'invalid-port "port ~a expects a number" port)))
@@ -694,8 +765,8 @@ Invalidating a route deletes the inputs it provided and keeps the route."
       (fail 'forbidden "zone ~a belongs to ~a and is not shared" id (or (assq-ref old 'participant) "nobody")))
     (when (and (not old) (>= (length (stage-zones stage)) 64)) (fail 'limit "zone limit reached"))
     (let* ((same-kind? (and old (equal? (assq-ref old 'kind) (symbol->string kind-name))))
-           (reshaped? (and same-kind? (eq? 'table kind-name) (not (equal? data (assq-ref old 'data)))))
-           (cleared (if reshaped? '("selection" "row") '()))
+           (reshaped? (and same-kind? (memq kind-name '(table graph)) (not (equal? data (assq-ref old 'data)))))
+           (cleared (if reshaped? (list "selection" (if (eq? 'graph kind-name) "node" "row")) '()))
            (zone `((id . ,id) (kind . ,(symbol->string kind-name)) (data . ,data)
                    (revision . ,(+ 1 (if old (assq-ref old 'revision) 0)))
                    (participant . ,(if old (assq-ref old 'participant) (actor-id actor)))
@@ -878,17 +949,25 @@ Invalidating a route deletes the inputs it provided and keeps the route."
                    (stage-participants stage)))
             #t)))
 
+(define (derived-port zone)
+  "The output port derived from selection on ZONE, or #f."
+  (case (zone-kind zone) ((table) "row") ((graph) "node") (else #f)))
+
 (define (derive-outputs zone port)
-  (if (and (eq? 'table (zone-kind zone)) (equal? port "selection"))
-      (let* ((outputs (remove (lambda (p) (equal? "row" (car p))) (assq-ref zone 'outputs)))
-             (rows (assoc-ref (assq-ref zone 'data) "rows"))
-             (selected (assoc-ref outputs "selection")))
-        (set-field zone 'outputs
-                   (if (unique-columns? zone)
-                       (set-field outputs "row"
-                                  (map cons (table-columns zone) (vector->list (vector-ref rows selected))))
-                       outputs)))
-      zone))
+  (let ((derived (derived-port zone)))
+    (if (and derived (equal? port "selection"))
+        (let* ((outputs (remove (lambda (p) (equal? derived (car p))) (assq-ref zone 'outputs)))
+               (selected (assoc-ref outputs "selection")))
+          (set-field zone 'outputs
+                     (case (zone-kind zone)
+                       ((graph) (set-field outputs "node" (graph-node-record zone selected)))
+                       (else
+                        (if (unique-columns? zone)
+                            (set-field outputs "row"
+                                       (map cons (table-columns zone)
+                                            (vector->list (vector-ref (assoc-ref (assq-ref zone 'data) "rows") selected))))
+                            outputs)))))
+        zone)))
 
 (define (route-delivery route to-zone to-port in value)
   (catch 'stage-error
@@ -900,12 +979,12 @@ Invalidating a route deletes the inputs it provided and keeps the route."
 Nothing changes unless every delivery succeeds."
   (let* ((zone (require-zone stage zone-id))
          (out (or (zone-port zone port "out") (fail 'invalid-port "zone ~a has no output port ~a" zone-id port))))
-    (when (and (eq? 'table (zone-kind zone)) (equal? port "row"))
-      (fail 'invalid-port "port row is derived from selection"))
+    (when (equal? port (derived-port zone))
+      (fail 'invalid-port "port ~a is derived from selection" port))
     (let* ((value (coerce-port zone port (caddr out) raw))
            (zone (derive-outputs (set-field zone 'outputs (set-field (assq-ref zone 'outputs) port value)) port))
            (emitted (filter-map (lambda (name) (assoc name (assq-ref zone 'outputs)))
-                                (if (equal? port "selection") (list port "row") (list port))))
+                                (if (and (derived-port zone) (equal? port "selection")) (list port (derived-port zone)) (list port))))
            (stage (stage-with stage 'zones (replace-zone stage zone)))
            (deliveries '()))
       (let loop ((routes (stage-routes stage)) (stage stage) (kept '()))
