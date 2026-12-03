@@ -39,7 +39,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
     `((result . ,(acons 'status (symbol->string status)
                             (alist-delete 'status result eq?))))))
 
-(define (evaluate-request workspace request)
+(define (evaluate-request workspace request source-limit)
   (catch #t
     (lambda ()
       (let* ((code (assoc-ref request "code"))
@@ -48,7 +48,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
              (context (caller-context request code))
              (result (cond ((and (procedure? workspace) context) (workspace code seconds context))
                            ((procedure? workspace) (workspace code seconds))
-                           (else (workspace-evaluate workspace code #:seconds seconds))))
+                           (else (workspace-evaluate workspace code #:seconds seconds #:source-limit source-limit))))
              (result (cond ((and context (assoc-ref context "verified"))
                             (acons 'participant (assoc-ref context "participant") result))
                            (context (acons 'credential-error (assoc-ref context "error") result))
@@ -79,7 +79,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
 
 (define* (serve-workspace path #:key (initialize (lambda (module) #t)) state-file isolated?
                           external-persistence? evaluator agents console-path console-evaluator look
-                          (finalize (lambda () #t)))
+                          (finalize (lambda () #t)) (source-limit 131072))
   "Serve a live Guile workspace through the Rust transport."
   (let ((transport #f) (workspace #f) (stop-agents #f) (console #f) (console-thread #f)
         (agents (or agents
@@ -109,7 +109,7 @@ the evaluator can refuse privileged work rather than treat the caller as a named
               `((result . ,(agents))))
             (lambda (key . args)
               `((error . ,(format #f "Agent discovery failed: ~s ~s" key args)))))
-          (evaluate-request workspace request)))
+          (evaluate-request workspace request source-limit)))
     (dynamic-wind
       (lambda () #t)
       (lambda ()

@@ -41,7 +41,7 @@
                   "--setenv" "GUILE_LOAD_COMPILED_PATH"
                   (string-join (store-paths %load-compiled-path) ":")
                   guile "--no-auto-compile" "-c"
-                  "(use-modules (weft daemon)) (setrlimit 'as 1073741824 1073741824) (setrlimit 'core 0 0) (serve-workspace \"/run/weft/worker.sock\" #:isolated? #t #:external-persistence? #t)"))))
+                  "(use-modules (weft daemon)) (setrlimit 'as 1073741824 1073741824) (setrlimit 'core 0 0) (serve-workspace \"/run/weft/worker.sock\" #:isolated? #t #:external-persistence? #t #:source-limit 8388608)"))))
 
 (define (valid-payload? type payload)
   (define (strings? value)
@@ -212,6 +212,8 @@
               (run-effect! proposal)))
         (with-mutex state-lock (copy-data proposal))))
     (define (worker-evaluate code seconds)
+      (unless (and (string? code) (<= (string-length code) 131072))
+        (error "Expected Scheme source up to 128 KiB"))
       (unless (and (real? seconds) (< 0 seconds) (<= seconds 50))
         (error "Expected timeout in (0, 50]"))
       (ensure-worker!)

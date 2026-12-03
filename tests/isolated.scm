@@ -98,7 +98,13 @@
     (test-equal "workspace direct data lookup" 17 (value "(saved-ref 'durable)"))
     (test-equal "workspace direct zone lookup" "ready" (value "(zone-ref 'status)"))
     (evaluate "(effect-propose! 'notify \"pending across restart\")")
+    (test-equal "large saved values fit through short evaluations" 'ok
+      (assq-ref (evaluate "(saved-set! 'large-state (vector (make-string 80000 #\\a) (make-string 80000 #\\b)))") 'status))
+    (test-equal "public evaluation retains its source limit" 'error
+      (assq-ref (evaluate (string-append "#t" (make-string 131072 #\space))) 'status))
     (stop!) (start!)
+    (test-equal "saved state larger than public source limit survives restart" '(80000 80000 #\a #\b)
+      (value "(let ((data (saved-ref 'large-state))) (list (string-length (vector-ref data 0)) (string-length (vector-ref data 1)) (string-ref (vector-ref data 0) 79999) (string-ref (vector-ref data 1) 79999)))"))
     (test-equal "isolated state survives restart" 17 (value "durable"))
     (test-equal "conditional update survives broker restart" 10 (value "(saved-ref 'stock)"))
     (test-equal "workspace inbox survives restart" '((1 claude "API ready"))

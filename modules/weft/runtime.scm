@@ -443,14 +443,14 @@
          (lambda () 'allocation-limit))))
    (lambda () 'timeout)))
 
-(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) actor)
+(define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) (source-limit 131072) actor)
   "Evaluate CODE and return bounded Scheme result and output fields."
   (unless (and (string? code)
-               (<= (string-length code) 131072)
+               (<= (string-length code) source-limit)
                (real? seconds)
                (> seconds 0)
                (<= seconds 50))
-    (error "Expected Scheme source up to 128 KiB and timeout in (0, 50]"))
+    (error "Expected bounded Scheme source and timeout in (0, 50]" source-limit))
   (let-values (((output output-text output-truncated?) (bounded-output limit))
                ((result-port result-text result-truncated?) (bounded-output limit)))
     (set-workspace-effects! workspace '())
