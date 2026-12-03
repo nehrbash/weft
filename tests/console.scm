@@ -1,4 +1,4 @@
-(use-modules (rnrs bytevectors) (weft console) (weft daemon) (weft transport) (ice-9 rdelim) (ice-9 ftw)
+(use-modules (rnrs bytevectors) (weft console) (weft conversation) (weft daemon) (weft transport) (ice-9 rdelim) (ice-9 ftw)
              (json) (srfi srfi-1) (srfi srfi-64))
 
 (test-begin "console")
@@ -578,6 +578,54 @@
       (map cdr images))
     (test-assert "image never sends a lease, stage-expect or mutation"
       (every (lambda (e) (equal? "image" (car e))) (reverse seen)))))
+
+(let* ((domain (make-domain)) (broker-log '()) (clients 0)
+       (manager
+        (make-conversation-client
+          (lambda (request)
+            (set! broker-log (cons request broker-log))
+            (let ((op (assoc-ref request "op")))
+              (cond
+                ((equal? op "sessions")
+                 '(("owner" . "broker")
+                   ("sessions" . #((("ownerId" . "participant") ("sessionId" . "session")
+                                    ("profile" . "fixture") ("title" . "Private conversation") ("status" . "idle"))))))
+                ((equal? op "open")
+                 (set! clients (+ clients 1))
+                 `(("owner" . "broker") ("generation" . "generation") ("client" . ,(number->string clients))))
+                ((equal? op "send") '(("accepted" . #t)))
+                ((equal? op "poll")
+                 '(("owner" . "broker") ("generation" . "generation") ("events" . #()) ("cursor" . 0)))
+                ((equal? op "detach") '(("detached" . #t)))
+                (else (error "Unexpected broker operation" op)))))))
+       (output (open-output-string)))
+  (serve-stage-bridge #:call (domain 'call) #:conversations manager #:output output
+    #:input (open-input-string
+              (string-join
+                (list (frame 1 "hello")
+                      (frame 2 "conversation-open" '("participant" . "participant") '("origin" . "broker"))
+                      (frame 3 "conversation-open" '("participant" . "participant") '("origin" . "broker") '("owner" . "broker"))
+                      (frame 4 "conversation-prompt" '("text" . "unsent"))
+                      (frame 5 "conversation-poll" '("handle" . "unknown")))
+                "\n" 'suffix)))
+  (let* ((replies (map json-string->scm (string-split (string-trim-right (get-output-string output)) #\newline)))
+         (opened (assoc-ref (cadr replies) "result")))
+    (test-assert "owner bridge advertises conversation capability"
+      (member "conversation-open" (vector->list (assoc-ref (assoc-ref (car replies) "result") "methods"))))
+    (test-equal "conversation open needs no shared-stage baseline" "connecting" (assoc-ref opened "state"))
+    (test-equal "conversation data never crosses the shared workspace channel" '() (domain 'log))
+    (test-equal "conversation fields cannot forge owner authority" "forged-authority" (code (list-ref replies 2)))
+    (test-equal "missing conversation handle is a protocol error" "bad-args" (code (list-ref replies 3)))
+    (test-assert "unknown conversation handles are refused" (not (ok? (list-ref replies 4))))
+    (test-equal "bridge EOF detaches its conversation" 1
+      (count (lambda (request) (equal? "detach" (assoc-ref request "op"))) broker-log))
+    (test-assert "bridge EOF never cancels a provider turn"
+      (not (any (lambda (request) (equal? "session/cancel" (assoc-ref (or (assoc-ref request "message") '()) "method"))) broker-log)))))
+
+(let* ((replies (session (list (frame 1 "hello") (frame 2 "conversation-open")) (make-domain))))
+  (test-assert "bridge without a broker omits conversation capability"
+    (not (member "conversation-open" (vector->list (assoc-ref (assoc-ref (car replies) "result") "methods")))))
+  (test-equal "bridge without a broker refuses conversations" "unknown-method" (code (cadr replies))))
 
 (define runner (test-runner-current))
 (test-end "console")

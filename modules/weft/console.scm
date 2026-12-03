@@ -2,6 +2,7 @@
   #:use-module (weft daemon)
   #:use-module (weft state)
   #:use-module (weft transport)
+  #:use-module (weft conversation)
   #:use-module (ice-9 rdelim)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 regex)
@@ -18,6 +19,9 @@
 (define mutating '("act" "layout" "route" "control" "decide" "answer" "renderer-report"))
 (define observing '("snapshot" "wait" "look" "image"))
 (define stage-methods (append '("hello") observing mutating))
+(define conversation-methods
+  '("conversation-open" "conversation-poll" "conversation-prompt" "conversation-cancel"
+    "conversation-permission" "conversation-close"))
 (define forbidden-keys '("token" "owner" "authority" "channel" "connection" "principal"))
 
 (define (failure code message)
@@ -193,7 +197,7 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
               ("epoch" . ,(or (assoc-ref value "epoch") 'null)))))
       (failure (or (assoc-ref value "code") "domain-error") (or (assoc-ref value "message") "refused"))))
 
-(define* (serve-stage-bridge #:key call (sessions (lambda () '()))
+(define* (serve-stage-bridge #:key call (sessions (lambda () '())) conversations
                              (input (current-input-port)) (output (current-output-port))
                              (sync-seconds 30) (clock current-time) (pause (lambda () (usleep 100000))))
   "Serve owner stage RPCs as JSON lines: one reply per request, no replays.
@@ -203,7 +207,8 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
         (baseline #f) (workspace #f) (last-sync #f) (broker-state "unknown")
         ;; The lease this connection last obtained, kept apart from the baseline so a
         ;; stale reply cannot forget a lease that release-on-exit must still hand back.
-        (held #f))
+        (held #f)
+        (methods (append stage-methods (if conversations conversation-methods '()))))
     (define (reply id value)
       (let* ((text (scm->json-string (cons (cons "id" id) value) #:unicode #t))
              (frame (if (< (utf8-length text) max-stage-frame)
@@ -248,12 +253,27 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
     (define (changed? value since)
       (not (and (equal? (assoc-ref value "generation") (car since))
                 (equal? (assoc-ref value "revision") (cdr since)))))
+    (define (conversation method params)
+      (define (invoke proc . names)
+        (apply proc conversations (apply required params names)))
+      (cond
+        ((equal? method "conversation-open")
+         (match (required params "participant" "origin")
+           ((participant origin)
+            (conversation-open! conversations participant origin (assoc-ref params "session")))))
+        ((equal? method "conversation-poll") (invoke conversation-poll! "handle"))
+        ((equal? method "conversation-prompt") (invoke conversation-prompt! "handle" "text"))
+        ((equal? method "conversation-cancel") (invoke conversation-cancel! "handle"))
+        ((equal? method "conversation-permission")
+         (invoke conversation-permission! "handle" "id" "option"))
+        ((equal? method "conversation-close") (invoke conversation-close! "handle"))))
     (define (dispatch method params)
       (cond
+        ((member method conversation-methods) (conversation method params))
         ((equal? method "hello")
          (sync!)
          `(("protocol" . ,stage-protocol) ("connection" . ,connection) ("channel" . "owner")
-           ("methods" . ,(list->vector stage-methods)) ("provenance" . ,(provenance #f))))
+           ("methods" . ,(list->vector methods)) ("provenance" . ,(provenance #f))))
         ((equal? method "snapshot")
          (sync!)
          (let ((value (snapshot!)) (since (assoc-ref params "revision")))
@@ -301,6 +321,7 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
                   (set! held #f)))
            value))))
     (define (release-on-exit!)
+      (when conversations (conversations-close! conversations))
       (when (and held (integer? (cdr held)))
         (catch #t
           (lambda ()
@@ -340,11 +361,11 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
                                            (string-append "Authority comes from the owner channel, not the field "
                                                           (car entry)))))
                               params)
-                    (unless (member method stage-methods)
+                    (unless (member method methods)
                       (failure "unknown-method" (string-append "Unknown stage method " method)))
                     `(("ok" . #t) ("result" . ,(dispatch method params)))))
                 (lambda (key . args)
-                  (cond ((eq? key 'stage-failure)
+                  (cond ((memq key '(stage-failure conversation-failure))
                          (when (string-prefix? "stale-" (car args)) (set! baseline #f))
                          `(("ok" . #f) ("error" . (("code" . ,(car args)) ("message" . ,(cadr args))))))
                         (else

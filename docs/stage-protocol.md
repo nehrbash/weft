@@ -87,6 +87,51 @@ stage credential verification and `retired` describes admission; neither proves
 liveness. Viewers show cached presence as unknown when disconnected. Durable
 offline and retired records remain available for attribution and history.
 
+## Conversations
+
+When a broker client is configured, `hello.methods` also advertises private
+conversation operations. These run in the owner bridge; they never enter the
+shared workspace evaluator, snapshots, zones, or render reports. A participant's
+`origin` identifies its broker owner, and `participant` must resolve in that
+broker's inventory. Opening a view attaches an existing session. It does not
+create another provider session.
+
+| Method | Params |
+|---|---|
+| `conversation-open` | `participant origin session?` |
+| `conversation-poll` | `handle` |
+| `conversation-prompt` | `handle text` |
+| `conversation-cancel` | `handle` |
+| `conversation-permission` | `handle id option` (null declines) |
+| `conversation-close` | `handle` |
+
+Each returns a conversation snapshot: `handle`, `participant`, `session`, `title`,
+`state`, `busy`, `controller`, `revision`, `notice`, `historyGap`, `truncated`,
+`messages`, `permissions`, and `candidates`. States are `choosing`, `connecting`,
+`ready`, `error`, and `closed`. If several sessions match, choose an explicit
+`candidates[].session` with another open call. Handles belong to one bridge
+connection and are fenced by broker owner, generation and attachment token.
+
+Messages contain `id`, `role`, `type`, `text`, and `status`. Permissions contain
+`id`, `title`, `text`, `options:[{id,label}]`, and `truncated`. A truncated
+permission cannot be approved. Active turns can be observed from multiple views;
+only the view that submitted a turn can cancel it or answer its permissions.
+Opening and polling advance the handshake without waiting for a provider turn.
+Transport failure requires explicit reopening; submitted work is never replayed.
+
+Closing an idle or observing view detaches it. A frontend hiding its own running
+turn must retain and poll that handle until completion, exposing pending
+permissions to the owner. Disconnecting its bridge abandons the controller:
+the broker declines its pending and future permission requests. It does not
+send a cancellation to the provider.
+
+The reusable `(weft conversation)` module accepts a broker request procedure;
+it has no renderer or workspace dependency. A bridge holds at most four
+attachments, each with at most 128 messages and 256 KiB of retained message JSON.
+Snapshots are capped at 512 KiB. Missing or clipped history is explicit.
+Frontends must keep conversation text out of shared render data, screenshots,
+and semantic inspection, including captures in flight when a view opens.
+
 ## Images
 
 An `image` zone's snapshot data is metadata only: `{alt, width, height, bytes,

@@ -18,6 +18,7 @@ check: build
 	guile --no-auto-compile -L modules tests/agents.scm
 	guile --no-auto-compile -L modules tests/acp.scm
 	guile --no-auto-compile -L modules tests/acp-attach.scm
+	guile --no-auto-compile -L modules tests/conversation.scm
 	guile --no-auto-compile -L modules tests/participant.scm
 	guile --no-auto-compile -L modules tests/acp-transport.scm
 	guile --no-auto-compile -L modules tests/orchestration.scm

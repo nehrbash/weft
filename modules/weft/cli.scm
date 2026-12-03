@@ -5,6 +5,7 @@
   #:use-module (weft daemon)
   #:use-module (weft isolated)
   #:use-module (weft console)
+  #:use-module (weft conversation)
   #:use-module (weft sessions)
   #:use-module (weft acp-transport)
   #:use-module (ice-9 rdelim)
@@ -144,7 +145,11 @@
 (define (stage-bridge)
   (serve-stage-bridge #:call (owner-stage-call (if (file-exists? (console-socket)) (console-socket) (isolated-socket))
                                                (owner-token-file))
-                      #:sessions (lambda () (catch #t broker-sessions (lambda _ '())))))
+                      #:sessions broker-sessions
+                      #:conversations
+                      (make-conversation-client
+                        (lambda (request)
+                          (agent-request request (agent-socket-path (default-socket-path)) #:seconds 2)))))
 
 (define (notify-hook provider)
   (let* ((event (json->scm (current-input-port)))
