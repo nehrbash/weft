@@ -6,10 +6,15 @@
   #:use-module (rnrs bytevectors)
   #:use-module (rnrs io ports)
   #:use-module (ice-9 sandbox)
-  #:export (read-state write-state! state-database! state-write-sql data? copy-data encode-data decode-data))
+  #:export (read-state write-state! state-database! state-write-sql data? copy-data encode-data decode-data
+            owner-string-limit))
 
-(define (encode-data value)
-  (unless (data? value) (error "Invalid wire data"))
+(define data-string-limit 131072)
+;; Owner render artifacts carry up to 700 KB of base64; sandbox and shared data keep the default.
+(define owner-string-limit 716800)
+
+(define* (encode-data value #:key (string-limit data-string-limit))
+  (unless (data? value #:string-limit string-limit) (error "Invalid wire data"))
   (define (encode value)
     (cond ((null? value) #("null"))
           ((pair? value) (vector "pair" (encode (car value)) (encode (cdr value))))
@@ -22,7 +27,7 @@
           ((boolean? value) (vector "boolean" value))))
   (scm->json-string (encode value)))
 
-(define* (decode-data text #:optional (limit 1048576))
+(define* (decode-data text #:optional (limit 1048576) #:key (string-limit data-string-limit))
   "Decode bounded tagged JSON without invoking the Scheme reader."
   (unless (and (string? text) (<= (string-length text) limit))
     (error "Wire data exceeds limit"))
@@ -45,10 +50,10 @@
   (call-with-time-and-allocation-limits (max 1 (/ limit 1048576)) (* 32 limit)
     (lambda ()
       (let ((value (decode (json-string->scm text) 0)))
-        (unless (data? value) (error "Invalid decoded data"))
+        (unless (data? value #:string-limit string-limit) (error "Invalid decoded data"))
         value))))
 
-(define (data? value)
+(define* (data? value #:key (string-limit data-string-limit))
   "Accept bounded, acyclic, readable data without procedures or ports."
   (let ((remaining 100000))
     (let walk ((value value) (ancestors '()) (depth 0))
@@ -63,7 +68,7 @@
                              (walk (cdr value) parents (+ depth 1)))
                         (every (lambda (item) (walk item parents (+ depth 1)))
                                (vector->list value))))))
-            ((string? value) (<= (string-length value) 131072))
+            ((string? value) (<= (string-length value) string-limit))
             (else (or (null? value) (boolean? value) (symbol? value) (keyword? value)
                       (char? value) (number? value))))))))
 

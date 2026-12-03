@@ -16,7 +16,7 @@
             stage-protocol stage-kinds stage-clock stage-lease-seconds stage-owner-lease-seconds
             stage-database-init! apply-stage-op stage-snapshot->json
             stage-error-reply stage-store-refresh! stage-store-dispatch-expect! stage-store-session
-            stage-store-artifact stage-store-look-data stage-change-statements))
+            stage-store-artifact stage-store-look-data stage-change-statements stage-store-image))
 
 (define stage-protocol "weft-stage/1")
 
@@ -283,11 +283,72 @@
   kind? (name kind-name) (status kind-status) (description kind-description)
   (schema kind-schema) (ports kind-ports) (normalize kind-normalize))
 
+(define png-magic (u8-list->bytevector '(137 80 78 71 13 10 26 10)))
+(define ihdr-type (string->utf8 "IHDR"))
+
+(define (png-dimensions bytes)
+  "The IHDR width and height of PNG BYTES as a pair, or #f without a PNG signature and IHDR chunk."
+  (and (>= (bytevector-length bytes) 24)
+       (equal? png-magic (let ((m (make-bytevector 8))) (bytevector-copy! bytes 0 m 0 8) m))
+       (equal? ihdr-type (let ((m (make-bytevector 4))) (bytevector-copy! bytes 12 m 0 4) m))
+       (cons (bytevector-u32-ref bytes 16 (endianness big)) (bytevector-u32-ref bytes 20 (endianness big)))))
+
+(define image-png-limit 94208)
+(define image-alt-limit 512)
+(define image-side-limit 1024)
+(define image-pixel-budget 8388608)
+
+(define (strict-base64 text what)
+  "Decoded bytes of TEXT, which must be canonical padded standard base64."
+  (let ((n (string-length text)))
+    (unless (and (positive? n) (zero? (modulo n 4))
+                 (string-every (lambda (c) (or (char<=? #\A c #\Z) (char<=? #\a c #\z) (char<=? #\0 c #\9)
+                                               (memv c '(#\+ #\/))))
+                               (string-trim-right text #\=))
+                 (<= (- n (string-length (string-trim-right text #\=))) 2))
+      (fail 'invalid-data "~a must be padded standard base64" what))
+    (let ((bytes (base64-decode text)))
+      (unless (equal? text (base64-encode bytes))
+        (fail 'invalid-data "~a must be canonical base64" what))
+      bytes)))
+
+(define (normalize-image data)
+  (let* ((fields (record-fields data `(("png" #t ,(text-limit (* 4 (quotient (+ image-png-limit 2) 3))))
+                                       ("alt" #t ,(text-limit image-alt-limit)))
+                                "image"))
+         (png (assoc-ref fields "png")) (alt (assoc-ref fields "alt")))
+    (when (string-null? alt) (fail 'invalid-data "image alt must be 1..~a characters" image-alt-limit))
+    (let* ((bytes (strict-base64 png "image png"))
+           (size (bytevector-length bytes))
+           (dimensions (png-dimensions bytes)))
+      (unless (<= size image-png-limit) (fail 'invalid-data "image png exceeds ~a bytes" image-png-limit))
+      (unless (and dimensions (= 13 (bytevector-u32-ref bytes 8 (endianness big))))
+        (fail 'invalid-data "image png has no PNG signature and IHDR header"))
+      (unless (and (<= 1 (car dimensions) image-side-limit) (<= 1 (cdr dimensions) image-side-limit))
+        (fail 'invalid-data "image dimensions must be 1..~a pixels on each side" image-side-limit))
+      (check-size `(("png" . ,png) ("alt" . ,alt) ("width" . ,(car dimensions)) ("height" . ,(cdr dimensions))
+                    ("bytes" . ,size) ("sha256" . ,(bytevector->base16-string (sha256 bytes))))
+                  "image"))))
+
+(define (image-pixel-bytes zones)
+  (fold (lambda (z total)
+          (if (equal? "image" (assq-ref z 'kind))
+              (let ((data (assq-ref z 'data))) (+ total (* 4 (assoc-ref data "width") (assoc-ref data "height"))))
+              total))
+        0 zones))
+
+(define (public-data zone)
+  "Zone data as published to viewers; image bytes are fetched separately by hash."
+  (let ((data (assq-ref zone 'data)))
+    (if (equal? "image" (assq-ref zone 'kind))
+        (filter (lambda (entry) (not (equal? "png" (car entry)))) data)
+        data)))
+
 (define (supported name description schema ports normalize)
   (make-kind name 'supported description schema ports normalize))
 
 (define unsupported-media
-  '(map graph image audio video pdf terminal canvas shader patcher page))
+  '(map graph audio video pdf terminal canvas shader patcher page))
 
 (define kinds
   (append
@@ -327,7 +388,10 @@
       (supported 'inspector "Key/value pairs for inspecting an object; at most 200."
                  "{entries: [{key, value}]}" '() (records-normalizer "entries" pairs-spec 200 "inspector"))
       (supported 'wiring "Key/value pairs describing connections; at most 200."
-                 "{entries: [{key, value}]}" '() (records-normalizer "entries" pairs-spec 200 "wiring")))
+                 "{entries: [{key, value}]}" '() (records-normalizer "entries" pairs-spec 200 "wiring"))
+      (supported 'image "One PNG with required alt text. Snapshots carry its hash, size and alt; viewers fetch the bytes by hash."
+                 "{png: padded base64 of at most 94208 PNG bytes, each side 1..1024 pixels, alt: 1..512 characters}; all images on the stage share 8 MiB of RGBA pixels"
+                 '() normalize-image))
     (map (lambda (name)
            (make-kind name 'unsupported
                       "No renderer primitive exists yet; publishing is refused rather than faked."
@@ -497,10 +561,13 @@
                    (inputs . ,(if same-kind? (assq-ref old 'inputs) '()))
                    (outputs . ,(if same-kind? (assq-ref old 'outputs) '()))))
            (zones (if old (replace-zone stage zone) (append (stage-zones stage) (list zone))))
+           (pixels (and (eq? kind-name 'image) (image-pixel-bytes zones)))
            (routes (filter (lambda (r)
                              (let ((from (assq-ref r 'from)) (to (assq-ref r 'to)))
                                (or same-kind? (and (not (equal? id (car from))) (not (equal? id (car to)))))))
                            (stage-routes stage))))
+      (when (and pixels (> pixels image-pixel-budget))
+        (fail 'limit "images would need ~a RGBA bytes; the stage allows ~a" pixels image-pixel-budget))
       (values (bump stage 'zones zones 'routes routes
                       'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
               (assq-ref zone 'revision)))))
@@ -699,8 +766,6 @@
 
 (define render-states '("presented" "offscreen" "unavailable"))
 (define artifact-limit 524288)
-(define png-magic (u8-list->bytevector '(137 80 78 71 13 10 26 10)))
-
 (define (validate-artifact artifact)
   "Check a PNG artifact's size, signature and declared dimensions; return its metadata."
   (unless (and (pair? artifact) (every pair? artifact)) (fail 'invalid-data "artifact must be an object"))
@@ -717,13 +782,10 @@
     (let ((bytes (catch #t (lambda () (base64-decode png)) (lambda _ (fail 'invalid-data "artifact png is not valid base64")))))
       (unless (<= (bytevector-length bytes) artifact-limit)
         (fail 'invalid-data "artifact exceeds ~a decoded bytes" artifact-limit))
-      (unless (and (>= (bytevector-length bytes) 24)
-                   (equal? png-magic (let ((m (make-bytevector 8))) (bytevector-copy! bytes 0 m 0 8) m))
-                   (equal? "IHDR" (utf8->string (let ((m (make-bytevector 4))) (bytevector-copy! bytes 12 m 0 4) m))))
-        (fail 'invalid-data "artifact is not a PNG"))
-      (unless (and (= width (bytevector-u32-ref bytes 16 (endianness big)))
-                   (= height (bytevector-u32-ref bytes 20 (endianness big))))
-        (fail 'invalid-data "artifact dimensions do not match the PNG header"))
+      (let ((dimensions (png-dimensions bytes)))
+        (unless dimensions (fail 'invalid-data "artifact is not a PNG"))
+        (unless (equal? dimensions (cons width height))
+          (fail 'invalid-data "artifact dimensions do not match the PNG header")))
       (let ((digest (bytevector->base16-string (sha256 bytes))))
         (when (and claimed (not (equal? claimed digest))) (fail 'invalid-data "artifact sha256 does not match its bytes"))
         `((width . ,width) (height . ,height) (source . ,source) (bytes . ,(bytevector-length bytes))
@@ -880,7 +942,7 @@
       ("zones" . ,(list->vector
                     (map (lambda (z)
                            `(("id" . ,(assq-ref z 'id)) ("kind" . ,(assq-ref z 'kind))
-                             ("data" . ,(assq-ref z 'data))
+                             ("data" . ,(public-data z))
                              ("ports" . ,(port-vector (kind-ports (kind-of-zone z))))
                              ("revision" . ,(assq-ref z 'revision))
                              ("participant" . ,(assq-ref z 'participant))
@@ -1040,7 +1102,7 @@
       (else 0))))
 
 (define (stage-semantic-bytes before after)
-  "Serialized semantic size change from BEFORE (or #f) to AFTER: image bytes are never counted."
+  "Serialized semantic size change from BEFORE (or #f) to AFTER; image zone PNGs count, render artifact PNGs do not."
   (let ((old (stage-rows before)) (new (stage-rows after)))
     (apply + (map (lambda (table)
                     (let ((o (assq-ref old table)) (n (assq-ref new table)))
@@ -1270,6 +1332,29 @@ Each open starts a new generation, clears any lease and advances the epoch."
                   ("age" . ,(max 0 (- (now) (assq-ref report 'reported-at))))
                   ,@(artifact-json (assq-ref report 'artifact))
                   ("png" . ,png)))))))
+
+;; Image bytes live in the in-memory zone, so this read never leaves the store lock.
+(define (stage-store-image store generation zone sha)
+  "ZONE's PNG while GENERATION and SHA (its sha256) are current, as a standard dispatch reply."
+  (with-mutex (store-mutex store)
+    (store-expire! store)
+    (let ((stage (current store)))
+      (catch 'stage-error
+        (lambda ()
+          (unless (and (string? generation) (string? sha) (= 64 (string-length sha))
+                       (string-every (lambda (c) (or (char<=? #\0 c #\9) (char<=? #\a c #\f))) sha))
+            (fail 'invalid-data "generation must be a string and sha256 64 lowercase hex digits"))
+          (unless (equal? generation (stage-generation stage))
+            (fail 'stale-generation "stage generation is ~a, not ~a" (stage-generation stage) generation))
+          (let* ((id (reference zone)) (found (require-zone stage id)) (data (assq-ref found 'data)))
+            (unless (equal? "image" (assq-ref found 'kind)) (fail 'not-image "zone ~a is not an image" id))
+            (unless (equal? sha (assoc-ref data "sha256"))
+              (fail 'stale-image "zone ~a now holds image ~a" id (assoc-ref data "sha256")))
+            `(("ok" . #t)
+              ("value" . (("zone" . ,id) ("revision" . ,(assq-ref found 'revision)) ("sha256" . ,sha)
+                          ("mime" . "image/png") ("base64" . ,(assoc-ref data "png"))))
+              ("revision" . ,(stage-revision stage)) ("epoch" . ,(stage-epoch stage)))))
+        (lambda (key code message) (stage-error-reply code message))))))
 
 (define (clip text limit) (if (> (string-length text) limit) (substring text 0 limit) text))
 

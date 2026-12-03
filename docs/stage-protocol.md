@@ -8,7 +8,7 @@ viewer renders and sends intents.
 
 | Channel | Authority |
 |---|---|
-| `weft stage-bridge` (stdio) | Owner. The bridge process reads the host owner-token file and calls the workspace's `stage`, `stage-snapshot`, `stage-look` and `stage-expect` owner operations. Whoever can start it as the host user is the owner, exactly as for `weft owner`. |
+| `weft stage-bridge` (stdio) | Owner. The bridge process reads the host owner-token file and calls the workspace's `stage`, `stage-snapshot`, `stage-look`, `stage-image` and `stage-expect` owner operations. Whoever can start it as the host user is the owner, exactly as for `weft owner`. |
 | `weft stage-connect HOST` | Same, from another machine: `weft-transport stage-ssh HOST` runs fixed-argv `ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- HOST 'exec $HOME/.guix-home/profile/bin/weft stage-bridge'`. No caller text reaches a shell. |
 | Isolated MCP endpoint | Participant only. It cannot present the owner token and cannot start the bridge. |
 
@@ -41,6 +41,7 @@ Request `{"id":…, "method":…, "params":{…}}`. Reply
 | `snapshot` | `generation?`, `revision?` | `snapshot`; `{unchanged:true,…}` when both match |
 | `wait` | `generation`, `revision`, `seconds ≤ 6` | repeated `snapshot` every 100 ms; returns the snapshot once it moves |
 | `look` | `zone?` | `look [ZONE]` |
+| `image` | `generation zone sha256` | owner `stage-image GENERATION ZONE SHA256`; returns `{zone, revision, sha256, mime:"image/png", base64}` |
 | `act` | `generation zone revision port value` | `input` |
 | `layout` | `generation epoch layout:[{zone,x,y,width,height}]` | `layout EPOCH ((zone x y w h)…)` |
 | `route` | `generation epoch op:add\|remove route [from to]` | `connect` / `disconnect` |
@@ -67,6 +68,18 @@ changes; `stageRevision` is the raw stage revision, comparable with a result's
 owner connection holding the driver lease, `"cli"` for owner requests without a
 bridge, or null when an agent or nobody drives; compare it with `hello`'s
 `connection` to tell this console from another.
+
+## Images
+
+An `image` zone's snapshot data is metadata only: `{alt, width, height, bytes,
+sha256}`. Snapshots, waits and agent `look` omit the source PNG, so it does
+not cross SSH on every revision. Rendered inspection PNGs remain available through `look`. Fetch them with `image`, which is read-only:
+it needs no baseline, never drives and never changes a lease. The host answers
+`stale-generation`, `unknown-zone`, `not-image`, `stale-image` (the zone's
+hash moved; re-snapshot and fetch the new hash) or `invalid-data`. The bridge refuses a malformed
+request (`sha256` must be 64 lowercase hex) with `bad-args` and refuses a reply
+whose `zone` or `sha256` differs from the request. Cache only the hashes the
+current snapshot references, and refetch after reconnecting.
 
 ## Fencing
 
@@ -167,7 +180,7 @@ read the owner token file, exactly as with `weft owner`; the isolated agents can
 ## Domain hooks
 
 Owner operations in `isolated.scm`, token-gated like `decide`: `stage (OP . ARGS)`,
-`stage-snapshot`, `stage-look [ZONE]`, `stage-expect (GENERATION OP . ARGS)`, and `#:console-evaluator` for the independent listener.
+`stage-snapshot`, `stage-look [ZONE]`, `stage-image (GENERATION ZONE SHA256)`, `stage-expect (GENERATION OP . ARGS)`, and `#:console-evaluator` for the independent listener.
 `value` is JSON text: the dispatch alist `{"ok":true,"value":…,"revision":n,"epoch":e}` or
 `{"ok":false,"code":…,"message":…}`. A thrown `(error "code: message")` is mapped
 to a code.

@@ -8,6 +8,7 @@ build:
 check: build
 	cargo test --locked
 	guile --no-auto-compile -L modules tests/runtime.scm
+	guile --no-auto-compile -L modules tests/state.scm
 	guile --no-auto-compile -L modules tests/recovery.scm
 	guile --no-auto-compile -L modules tests/ownership.scm
 	guile --no-auto-compile -L modules tests/sessions.scm

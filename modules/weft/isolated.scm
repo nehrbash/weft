@@ -364,7 +364,7 @@
              (provided (assoc-ref request "token")))
         (unless (and (string? provided) (equal? provided token)) (error "Owner authentication failed"))
         (let* ((operation (string->symbol (assoc-ref request "operation")))
-               (arguments (decode-data (assoc-ref request "arguments")))
+               (arguments (decode-data (assoc-ref request "arguments") 1048576 #:string-limit owner-string-limit))
                (driver (owner-actor (owner-connection request))))
          (when (and allowed (not (memq operation allowed)))
            (error "Operation is not served on the console socket"))
@@ -389,6 +389,12 @@
                                   `(("ok" . #t) ("value" . ,found))
                                   (stage-error-reply 'unknown-zone (string-append "no zone named " zone))))))
               (_ (error "Expected an optional zone id"))))
+           ((stage-image)
+            (json-result
+              (match arguments
+                (((? string? expected) (? string? zone) (? string? sha256))
+                 (stage-store-image stage expected zone sha256))
+                (_ (stage-error-reply 'bad-args "Expected a generation, zone and sha256")))))
            ((stage-snapshot)
             (let* ((base (stage-store-snapshot stage))
                    (observed (with-mutex state-lock (cons effects-revision (effects-json)))))
@@ -462,7 +468,7 @@
         (lambda ()
           (unless (string-prefix? "WEFT-OWNER " code) (error "The console socket serves owner stage operations only"))
           (control (substring code 11) #:async? #t
-                   #:allowed '(stage stage-expect stage-look stage-snapshot inspect decide decide-generation)))
+                   #:allowed '(stage stage-expect stage-look stage-snapshot stage-image inspect decide decide-generation)))
         (lambda args
           `((generation . ,generation) (status . error) (value . ,(object->string args))
             (output . "") (truncated . #f)))))

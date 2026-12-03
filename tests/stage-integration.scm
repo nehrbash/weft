@@ -1,5 +1,5 @@
 (use-modules (weft isolated) (weft daemon) (weft state) (weft mcp) (weft console) (json)
-             (srfi srfi-64) (srfi srfi-1) (ice-9 rdelim) (ice-9 threads))
+             (srfi srfi-64) (srfi srfi-1) (rnrs bytevectors) (gcrypt base64) (ice-9 rdelim) (ice-9 threads))
 (test-begin "stage-integration")
 (define runner (test-runner-current))
 (define directory (mkdtemp "/tmp/weft-stage-integration-XXXXXX"))
@@ -37,6 +37,40 @@
                                        (else 500000)))
                          (list type payload)))))
       port)))
+(define crc-table
+  (list->vector
+    (map (lambda (n)
+           (let loop ((c n) (k 0))
+             (if (= k 8) c (loop (if (odd? c) (logxor #xEDB88320 (ash c -1)) (ash c -1)) (+ k 1)))))
+         (iota 256))))
+(define (crc32 bytes)
+  (logxor #xFFFFFFFF
+          (fold (lambda (b c) (logxor (vector-ref crc-table (logand (logxor c b) #xFF)) (ash c -8)))
+                #xFFFFFFFF bytes)))
+(define (u32 n) (list (ash n -24) (logand (ash n -16) 255) (logand (ash n -8) 255) (logand n 255)))
+(define (chunk type data)
+  (let ((typed (append (map char->integer (string->list type)) data)))
+    (append (u32 (length data)) typed (u32 (crc32 typed)))))
+(define (noise-png-base64 width height)
+  "A valid RGB PNG of pseudo-random pixels in stored (uncompressed) deflate blocks."
+  (let* ((state (seed->random-state 7))
+         (raw (append-map (lambda (_) (cons 0 (map (lambda (_) (random 256 state)) (iota (* 3 width)))))
+                          (iota height)))
+         (adler (let loop ((bytes raw) (a 1) (b 0))
+                  (if (null? bytes) (+ (* b 65536) a)
+                      (let ((a (modulo (+ a (car bytes)) 65521)))
+                        (loop (cdr bytes) a (modulo (+ b a) 65521))))))
+         (blocks (let loop ((bytes raw) (out '()))
+                   (let* ((n (min 65535 (length bytes))) (last? (= n (length bytes))))
+                     (let ((out (append out (list (if last? 1 0) (logand n 255) (ash n -8)
+                                                  (logand (lognot n) 255) (logand (ash (lognot n) -8) 255))
+                                        (list-head bytes n))))
+                       (if last? out (loop (list-tail bytes n) out))))))
+         (png (append '(137 80 78 71 13 10 26 10)
+                      (chunk "IHDR" (append (u32 width) (u32 height) '(8 2 0 0 0)))
+                      (chunk "IDAT" (append '(#x78 #x01) blocks (u32 adler)))
+                      (chunk "IEND" '()))))
+    (base64-encode (u8-list->bytevector png))))
 (define modules-path (dirname (dirname (search-path %load-path "weft/isolated.scm"))))
 ;; spawn, not fork: bridge threads hold pipe descriptors that a forked host would
 ;; inherit, so closing a bridge's input would never reach EOF.
@@ -509,7 +543,91 @@
           (take b)
           (a 'close)
           (test-equal "the pre-restart connection's late close leaves the new lease" (list "owner" b-id) (holder))
-          (b 'close))))
+          (b 'close)))
+      (let* ((dot "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==") (red "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==")
+             (publish (lambda (png) (as-credential "good" (format #f "(stage-publish! 'pic 'image '((png . ~s) (alt . \"A test image\")))" png))))
+             (meta (lambda () (assoc-ref (zone "pic") "data")))
+             (fetch (lambda (bridge zone sha . gen)
+                      (bridge 'send "image" `(("generation" . ,(if (pair? gen) (car gen) (generation)))
+                                              ("zone" . ,zone) ("sha256" . ,sha)))))
+             (lease (lambda () (list (holder) (epoch))))
+             (a (open-bridge)))
+        (connect a)
+        (publish dot)
+        (let ((sha (assoc-ref (meta) "sha256")))
+          (test-assert "the image zone snapshot carries metadata"
+            (and (string? sha) (= 64 (string-length sha)) (equal? 1 (assoc-ref (meta) "width"))
+                 (equal? 1 (assoc-ref (meta) "height")) (integer? (assoc-ref (meta) "bytes"))
+                 (equal? "A test image" (assoc-ref (meta) "alt"))))
+          (test-assert "owner snapshots carry no image bytes"
+            (not (string-contains (assq-ref (console 'stage-snapshot) 'value) dot)))
+          (test-assert "bridge snapshot and wait carry no image bytes"
+            (let ((snap (a 'send "snapshot" '())))
+              (and (not (string-contains (scm->json-string snap) dot))
+                   (not (string-contains
+                          (scm->json-string
+                            (a 'send "wait" `(("generation" . ,(generation)) ("revision" . 0) ("seconds" . 1))))
+                          dot)))))
+          (test-assert "agent look carries no image bytes"
+            (not (string-contains (scm->json-string (remote-look socket-path "pic")) dot)))
+          (let* ((before (lease)) (reply (fetch a "pic" sha)) (image (assoc-ref reply "result")))
+            (test-assert "the bridge fetches the image by zone and hash" (ok? reply))
+            (test-equal "the payload is the published PNG"
+              (list "pic" sha "image/png" dot)
+              (map (lambda (k) (assoc-ref image k)) '("zone" "sha256" "mime" "base64")))
+            (test-equal "fetching takes no lease and moves no epoch" before (lease)))
+          (as-credential "good" "(stage-acquire!)")
+          (let ((before (lease)))
+            (test-assert "fetching works while an agent drives" (ok? (fetch a "pic" sha)))
+            (test-equal "and leaves the agent's lease alone" before (lease)))
+          (as-credential "good" "(stage-release!)")
+          (test-equal "an unknown zone is refused" "unknown-zone" (code (fetch a "nowhere" sha)))
+          (test-equal "a non-image zone is refused" "not-image" (code (fetch a "f" sha)))
+          (test-equal "a malformed hash is refused by the bridge" "bad-args" (code (fetch a "pic" "ABC")))
+          (test-equal "malformed host arguments are refused" "bad-args"
+            (assoc-ref (json-string->scm (assq-ref (console 'stage-image 1 2 3) 'value)) "code"))
+          (test-equal "a wrong owner token cannot fetch" 'error
+            (assq-ref (owner-request console-path (make-string 64 #\z) 'stage-image (generation) "pic" sha) 'status))
+          (test-equal "the participant socket cannot fetch with a wrong token" 'error
+            (assq-ref (owner-request socket-path (make-string 64 #\z) 'stage-image (generation) "pic" sha) 'status))
+          (publish red)
+          (let ((sha2 (assoc-ref (meta) "sha256")))
+            (test-assert "republishing changes the hash" (not (equal? sha sha2)))
+            (test-equal "the old hash is stale-image" "stale-image" (code (fetch a "pic" sha)))
+            (connect a)
+            (test-equal "the new hash fetches the new PNG" red (assoc-ref (assoc-ref (fetch a "pic" sha2) "result") "base64"))
+            (let ((old (generation)))
+              (stop!) (start!)
+              (test-equal "the old generation is stale after restart" "stale-generation" (code (fetch a "pic" sha2 old)))
+              (connect a)
+              (test-equal "the image survives restart with its zone" red
+                (assoc-ref (assoc-ref (fetch a "pic" sha2) "result") "base64")))))
+        (let* ((big (noise-png-base64 256 160))
+               (revision (assoc-ref (zone "pic") "revision"))
+               (report (lambda (png)
+                         (a 'send "renderer-report"
+                            (gen '("zone" . "pic") `("revision" . ,revision) '("state" . "presented") '("status" . "ok")
+                                 '("summary" . "large crop") '("errors" . #())
+                                 `("inspection" . (("mime" . "image/png") ("base64" . ,png) ("width" . 256) ("height" . 160))))))))
+          (test-assert "the regression artifact exceeds the ordinary string bound" (> (string-length big) 131072))
+          (connect a)
+          (test-assert "the owner bridge accepts a large render artifact" (ok? (report big)))
+          (test-assert "the stored render carries the whole artifact"
+            (let* ((look (remote-look socket-path "pic"))
+                   (viewers (assoc-ref (assoc-ref (vector-ref (assoc-ref look "zones") 0) "render") "viewers")))
+              (any (lambda (v) (equal? big (assoc-ref (assoc-ref v "artifact") "base64"))) (vector->list viewers))))
+          (test-equal "an artifact past the owner allowance is refused" "bad-args"
+            (code (report (string-append "iVBORw0KGgo" (make-string (- owner-string-limit 8) #\A)))))
+          (test-equal "the host refuses an envelope string past the owner allowance" 'error
+            (assq-ref (remote-evaluate console-path
+                        (string-append "WEFT-OWNER "
+                          (scm->json-string
+                            `((token . ,token) (operation . "stage-look")
+                              (arguments . ,(scm->json-string
+                                              (vector "pair" (vector "string" (make-string (+ owner-string-limit 1) #\a))
+                                                      (vector "null"))))))))
+                      'status)))
+        (a 'close)))
     ;; legacy zones appear on the stage and recover
     (as-credential "good" "(zone-set! 'legacy 'text \"hello\")")
     (test-equal "legacy zone is on the stage" "hello" (assoc-ref (zone "legacy") "data"))

@@ -16,7 +16,7 @@
 (define max-wait-seconds 6)
 
 (define mutating '("act" "layout" "route" "control" "decide" "answer" "renderer-report"))
-(define observing '("snapshot" "wait" "look"))
+(define observing '("snapshot" "wait" "look" "image"))
 (define stage-methods (append '("hello") observing mutating))
 (define forbidden-keys '("token" "owner" "authority" "channel" "connection" "principal"))
 
@@ -45,7 +45,7 @@ An oversized frame is drained to its newline without being kept and reported as 
 
 (define (json-object? value) (and (list? value) (every pair? value)))
 
-(define max-artifact-chars 716800)
+(define max-artifact-chars owner-string-limit)
 
 (define (inspection-artifact inspection)
   "Validate a viewer-supplied PNG as inline bytes and return the core artifact object.
@@ -72,6 +72,10 @@ Paths and unknown fields are refused so a report can never make the host read a 
        (unless (and (string? source) (<= 1 (string-length source) 128))
          (failure "bad-args" "inspection source must be 1..128 characters"))
        `(("png" . ,data) ("width" . ,width) ("height" . ,height) ("source" . ,source))))))
+
+(define (sha256-hex? value)
+  (and (string? value) (= 64 (string-length value))
+       (string-every (lambda (c) (or (char<=? #\0 c #\9) (char<=? #\a c #\f))) value)))
 
 (define (required params . names)
   (map (lambda (name)
@@ -143,7 +147,8 @@ Paths and unknown fields are refused so a report can never make the host read a 
 renders; it is host context on the token-authenticated channel, not caller input."
   (string-append "WEFT-OWNER "
     (scm->json-string `((token . ,token) (operation . ,(symbol->string operation))
-                        (arguments . ,(encode-data arguments)) (connection . ,connection)))))
+                        (arguments . ,(encode-data arguments #:string-limit owner-string-limit))
+                        (connection . ,connection)))))
 
 (define (owner-stage-call socket token-file)
   "Return a CALL procedure (OP ARGS CONNECTION) -> dispatch alist for the host's owner channel.
@@ -163,6 +168,7 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
                          (list generation id (printed->scheme expected) (string->symbol decision))))))
               ((equal? op "snapshot") (send 'stage-snapshot))
               ((equal? op "look") (apply send 'stage-look args))
+              ((equal? op "image") (apply send 'stage-image args))
               ((equal? op "stage-expect")
                (match args
                  ((generation inner . rest)
@@ -181,7 +187,7 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
   (unless (json-object? value) (failure "domain-error" "Domain returned a non-object"))
   (if (assoc-ref value "ok")
       (let ((payload (assoc-ref value "value")))
-        (if (equal? method "snapshot")
+        (if (member method '("snapshot" "image"))
             payload
             `(("value" . ,payload) ("revision" . ,(or (assoc-ref value "revision") 'null))
               ("epoch" . ,(or (assoc-ref value "epoch") 'null)))))
@@ -268,6 +274,18 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
                       `(("unchanged" . #t) ("generation" . ,(assoc-ref value "generation"))
                         ("revision" . ,(assoc-ref value "revision"))))
                      (else (pause) (loop)))))))
+        ((equal? method "image")
+         (match (required params "generation" "zone" "sha256")
+           ((generation zone sha256)
+            (unless (and (string? generation) (<= 1 (string-length generation) 1024)
+                         (string? zone) (<= 1 (string-length zone) 128)
+                         (sha256-hex? sha256))
+              (failure "bad-args" "image needs a generation, a zone and a lowercase hex sha256"))
+            (let ((image (dispatch-result method (domain "image" generation zone sha256))))
+              (unless (and (json-object? image) (equal? zone (assoc-ref image "zone"))
+                           (equal? sha256 (assoc-ref image "sha256")))
+                (failure "domain-error" "Host returned a different image than requested"))
+              image))))
         (else
          (fence! method params)
          (let* ((operation (translate method params connection))
