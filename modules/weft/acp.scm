@@ -237,11 +237,15 @@
       (map (lambda (server)
              (if (weft-connection? server) (with-environment server credential-env) server))
            (remove canonical-entry? configured))
-      (if executable
+      (if (not executable)
+          (begin
+            (format (current-error-port)
+                    "weft: no weft executable beside this program and WEFT_EXECUTABLE is unset; the ~a server and its credential were not injected, so the session will be anonymous~%"
+                    canonical-server)
+            '())
           `((("name" . ,canonical-server) ("command" . ,executable)
              ("args" . #("connect-workspace"))
-             ("env" . ,(list->vector (append credential-env scope-env)))))
-          '())))))
+             ("env" . ,(list->vector (append credential-env scope-env))))))))))
 
 (define (verify-participant broker credential)
   (let ((entry (and (string? credential) (<= (string-length credential) 128)
@@ -251,7 +255,7 @@
       (unless (and session (session-loaded? session) (session-owner session)
                    (memq (profile-state (session-profile session)) '(ready starting))
                    (memq session (broker-sessions broker)))
-        (error "Invalid participant credential"))
+        (error "Invalid participant credential: it was revoked by a session reload, provider failure or forget, or it came from another broker generation; reconnect to receive a fresh one"))
       `(("participant" . ,(session-owner session))
         ("sessionId" . ,(session-id session))
         ("provider" . ,(profile-provider (session-profile session)))

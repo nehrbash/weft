@@ -134,6 +134,8 @@
           (reply (remote-evaluate socket-path "(effect-propose! 'notify \"anonymous-note\")")))
       (test-assert "anonymous proposal is refused for want of a credential"
         (refused? reply "verified participant credential"))
+      (test-assert "the refusal names the reason and points at whoami"
+        (and (refused? reply "no credential presented") (refused? reply "(whoami)")))
       (test-equal "anonymous proposal records nothing" before
         (vector-length (assoc-ref (owner-snapshot) "effects"))))
 

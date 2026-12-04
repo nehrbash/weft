@@ -37,7 +37,7 @@
     (effect-list "(effect-list #:key before)"
      "Page your own effect proposals, newest first, 32 at a time; pass #:before ID for older ones.")
     (effect-propose! "(effect-propose! TYPE PAYLOAD)"
-     "Propose notify, write-file, run or session-send for owner review. A proposal is not permission and never runs by itself; it needs a verified participant credential.")
+     "Propose notify, write-file, run or session-send for owner review. A proposal is not permission and never runs by itself; it needs a verified participant credential, and (whoami) says whether yours is verified and why not.")
     (effect-status "(effect-status ID)"
      "Return your retained proposal ID: state, times and a receipt preview of up to 1024 characters.")
     (event-emit! "(event-emit! TOPIC PAYLOAD #:key source key)" "Queue PAYLOAD on TOPIC for registered hooks.")
@@ -91,11 +91,19 @@
     (stage-kinds "(stage-kinds)" "List zone kinds with schema, ports and support status.")
     (stage-layout! "(stage-layout! EPOCH ENTRIES)" "Arrange zones as ((id x y width height) ...); needs the driving lease at EPOCH.")
     (stage-look "(stage-look ID)" "Return zone ID with the owner's actual render report and errors.")
+    (stage-credential "(stage-credential)"
+     "Return #t when this connection is a verified participant that may write the stage, else #f. Cheap guard before stage writes; (whoami) says why not.")
+    (stage-follow! "(stage-follow! ID KIND SAVED-NAME #:key access)"
+     "Keep zone ID published from saved value SAVED-NAME; every later saved-set! of it, by anyone, republishes it under your authority. Needs a verified participant and an existing saved name; the isolated workspace only.")
+    (stage-follows "(stage-follows)" "List the zones kept published from saved values: zone, kind, saved name and binder.")
+    (stage-patch-rows! "(stage-patch-rows! ID #:key upserts deletes)"
+     "Upsert full rows and delete rows by key value in table zone ID; the selection stays on its key. The table needs a unique key column.")
     (stage-publish! "(stage-publish! ID KIND DATA #:key access)"
      "Publish a typed zone; ACCESS 'shared lets others replace it. See (stage-kinds) for kinds and data shapes.")
     (stage-release! "(stage-release!)" "Release the driving lease.")
     (stage-remove! "(stage-remove! ID)" "Remove zone ID.")
     (stage-snapshot "(stage-snapshot)" "Read the whole stage: zones, routes, layout, control and decisions.")
+    (stage-unfollow! "(stage-unfollow! ID)" "Stop republishing zone ID from its saved value; only its binder or the owner may.")
     (tool-call "(tool-call NAME ARGUMENTS)" "Invoke tool NAME as MCP would.")
     (tool-define! "(tool-define! NAME DESCRIPTION PROCEDURE #:key properties required)"
      "Expose PROCEDURE as a typed MCP tool beside evaluate.")
@@ -111,6 +119,8 @@
     (watch! "(watch! SUBSCRIBER TARGET #:key deliver)"
      "Subscribe to a peer: TARGET is (session ID), (provider NAME), (agent NAME) or (topic SYM).")
     (watch-list "(watch-list)" "List watches.")
+    (whoami "(whoami)"
+     "Report whether this connection is a verified participant: verified, participant, session, credential-id, provider and a reason when not. Check it before writing; use the weft-workspace server, not the plugin_mcp copy, in hosted sessions.")
     (workspace-describe "(workspace-describe NAME)"
      "Describe one bound name, given as a symbol or string: origin, kind, signature, arity and documentation, never its value. Origin built-in, weft, user-defined or redefined says what the binding is now, not who defined it.")
     (workspace-functions "(workspace-functions #:key prefix after limit)"

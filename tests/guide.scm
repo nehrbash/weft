@@ -1,4 +1,4 @@
-(use-modules (weft runtime) (weft guide) (ice-9 sandbox) (srfi srfi-1) (srfi srfi-64))
+(use-modules (weft runtime) (weft guide) (weft sandbox) (ice-9 sandbox) (srfi srfi-1) (srfi srfi-13) (srfi srfi-64))
 (test-begin "guide")
 (define runner (test-runner-current))
 (define directory (mkdtemp "/tmp/weft-guide-XXXXXX"))
@@ -58,8 +58,9 @@
                                     (not (memq name builtins)) name))
                 (hash-fold (lambda (k v acc) (cons k acc)) '() (module-obarray module)))))
 (define sandbox-builtins
-  (let ((fresh (make-sandbox-module all-pure-and-impure-bindings)))
-    (hash-fold (lambda (k v acc) (cons k acc)) '() (module-obarray fresh))))
+  (let ((fresh (make-sandbox-module (append all-pure-and-impure-bindings sandbox-extra-bindings))))
+    (append '(set! random seed->random-state random-state? current-time current-time-ms)
+            (hash-fold (lambda (k v acc) (cons k acc)) '() (module-obarray fresh)))))
 (define function-docs (module-ref (resolve-module '(weft guide)) 'function-docs))
 (define documented (map car function-docs))
 (test-equal "every bound isolated public name is documented" '()
@@ -69,6 +70,20 @@
 (test-equal "every documentation row names a binding somewhere" '()
   (let ((bound (append (weft-bound-names isolated '()) (weft-bound-names trusted '()))))
     (remove (lambda (n) (memq n bound)) documented)))
+(test-assert "the stage follow, patch and identity calls have guide entries"
+  (every (lambda (name) (memq name documented))
+         '(stage-follow! stage-unfollow! stage-follows stage-patch-rows! whoami stage-credential)))
+(test-assert "the stage, effects and collaboration topics mention whoami"
+  (every (lambda (topic)
+           (string-contains (value-of isolated (format #f "(workspace-help '~a)" topic)) "(whoami)"))
+         '(stage effects collaboration)))
+(test-assert "the stage topic documents follow and patch"
+  (let ((text (value-of isolated "(workspace-help 'stage)")))
+    (and (string-contains text "stage-follow!") (string-contains text "stage-unfollow!")
+         (string-contains text "stage-patch-rows!"))))
+(test-assert "whoami is plain read-only: it answers and never touches the stage"
+  (let ((record (value-of isolated "(whoami)")))
+    (and (eq? #f (field record 'verified)) (string? (field record 'reason)))))
 (test-assert "weft procedures carry documentation in the sandbox"
   (let ((doc (value-of isolated "(procedure-documentation stage-emit!)")))
     (and (string? doc) (string-prefix? "(stage-emit!" doc))))

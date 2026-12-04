@@ -322,6 +322,31 @@
         (test-equal "bridge EOF leaves shared jobs alive" "running"
                     (assq-ref (client "(assq-ref (job-status pending) 'state)") 'value))))
     (lambda () (workspace-close workspace))))
+(let ((workspace (make-workspace #:isolated? #t)))
+  (define (client code)
+    (let* ((requests
+            (string-append
+             (scm->json-string '((jsonrpc . "2.0") (id . 1) (method . "initialize"))) "\n"
+             (scm->json-string `((jsonrpc . "2.0") (id . 2) (method . "tools/call")
+                                (params (name . "evaluate") (arguments (code . ,code) (format . "record"))))) "\n"))
+           (output (open-output-string)))
+      (serve-mcp (open-input-string requests) output
+                 #:evaluate (lambda (source seconds)
+                              (workspace-evaluate workspace source #:seconds seconds)))
+      (call-with-input-string (get-output-string output)
+        (lambda (input)
+          (read-line input)
+          (let* ((reply (json-string->scm (read-line input)))
+                 (content (assoc-ref (assoc-ref reply "result") "content")))
+            (call-with-input-string (assoc-ref (vector-ref content 0) "text") read))))))
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (let* ((reply (client "(whoami)"))
+             (record (call-with-input-string (assq-ref reply 'value) read)))
+        (test-equal "whoami through the MCP evaluate path is the anonymous record" '(ok #f #f)
+          (list (assq-ref reply 'status) (assq-ref record 'verified) (assq-ref record 'participant)))))
+    (lambda () (workspace-close workspace))))
 (let* ((directory (mkdtemp "/tmp/weft-bridge-XXXXXX"))
        (path (string-append directory "/workspace.sock"))
        (child #f) (first #f) (second #f))

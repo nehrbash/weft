@@ -292,6 +292,9 @@
 (define* (main args #:key (initialize (lambda (module) #t)))
   "Run standalone MCP, a shared daemon, a bridge, or one Scheme evaluation."
   (define* (connect path #:optional isolated?)
+    (when (and isolated? (not (getenv "WEFT_PARTICIPANT_CREDENTIAL")))
+      (format (current-error-port)
+              "weft: WEFT_PARTICIPANT_CREDENTIAL is unset; this workspace connection is anonymous and cannot write the stage~%"))
     (serve-stdio #:isolated? isolated?
                  #:look (and isolated? (lambda (zone) (remote-look path zone)))
                  #:agents (if isolated?

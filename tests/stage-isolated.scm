@@ -319,7 +319,7 @@
         (let ((reply (as-other "(stage-emit! 'gr 'selection \"b\")")))
           (and (eq? 'error (assq-ref reply 'status)) (equal? "a" (assoc-ref (gi-value) "id")))))
       (test-assert "republishing changed content clears the selection and the inspector value"
-        (begin (evaluate "(stage-publish! 'gr 'graph '((nodes ((id . \"a\")) ((id . \"b\")))))")
+        (begin (evaluate "(stage-publish! 'gr 'graph '((nodes ((id . \"b\")))))")
                (and (not (assoc "selection" (assoc-ref (zone-of (snapshot) "gr") "outputs")))
                     (not (assoc "value" (assoc-ref (zone-of (snapshot) "gi") "inputs")))))))
     (let ((envelope (lambda (connection operation . arguments)
@@ -388,7 +388,113 @@
       (test-assert "new generation after restart"
         (not (equal? generation (assoc-ref (snapshot) "generation"))))
       (test-equal "no lease after restart" 'null
-        (assoc-ref (assoc-ref (snapshot) "control") "driver"))))
+        (assoc-ref (assoc-ref (snapshot) "control") "driver")))
+    (let* ((read-value (lambda (reply) (call-with-input-string (assq-ref reply 'value) read)))
+           (out (lambda (reply) (or (assq-ref reply 'output) "")))
+           (text (lambda (reply) (string-append (or (assq-ref reply 'value) "") (out reply)))))
+      ;; Identity: every hosted session carries its own credential, and whoami says so.
+      (test-assert "two verified participants both publish in the same host"
+        (and (eq? 'ok (assq-ref (evaluate "(stage-publish! 'cz1 'text \"a\")") 'status))
+             (eq? 'ok (assq-ref (as-other "(stage-publish! 'cz2 'text \"b\")") 'status))
+             (equal? "claude:abc" (assoc-ref (zone-of (snapshot) "cz1") "participant"))
+             (equal? "claude:def" (assoc-ref (zone-of (snapshot) "cz2") "participant"))))
+      (let ((me (read-value (evaluate "(whoami)"))))
+        (test-equal "whoami reports a verified participant" '(#t "claude:abc" "cid" "joined")
+          (map (lambda (key) (assq-ref me key)) '(verified participant credential-id reason)))
+        (test-assert "whoami never carries the raw credential"
+          (not (string-contains (assq-ref (evaluate "(whoami)") 'value) "good"))))
+      (let ((nobody (read-value (anonymous "(whoami)"))))
+        (test-assert "whoami as an anonymous caller says no credential was presented"
+          (and (not (assq-ref nobody 'verified)) (not (assq-ref nobody 'participant))
+               (string-contains (assq-ref nobody 'reason) "no credential"))))
+      (let ((bad (read-value (remote-evaluate socket-path "(whoami)" #:credential "bogus"))))
+        (test-assert "whoami with a rejected credential says rejected"
+          (and (not (assq-ref bad 'verified)) (string-contains (assq-ref bad 'reason) "rejected"))))
+      (test-equal "stage-credential follows the verification" '(#t #f)
+        (list (value "(stage-credential)") (read-value (anonymous "(stage-credential)"))))
+      (test-assert "workspace-state carries the caller's identity"
+        (eq? #t (assq-ref (assq-ref (value "(workspace-state)") 'identity) 'verified)))
+      (test-assert "a refused anonymous write names the caller, the reason and whoami"
+        (let ((reply (anonymous "(stage-publish! 'anon2 'text \"x\")")))
+          (and (eq? 'error (assq-ref reply 'status))
+               (string-contains (out reply) "refused")
+               (string-contains (out reply) "unverified")
+               (string-contains (out reply) "caller is anonymous")
+               (string-contains (out reply) "no credential presented")
+               (string-contains (out reply) "(whoami)"))))
+      (test-assert "the help topics point at whoami"
+        (every (lambda (topic) (string-contains (value (format #f "(workspace-help '~a)" topic)) "(whoami)"))
+               '(stage effects collaboration)))
+      ;; Live panels: a saved value drives a zone under its binder's authority.
+      (let* ((wxz (lambda () (zone-of (snapshot) "wxz")))
+             (rows (lambda () (vector->list (assoc-ref (assoc-ref (wxz) "data") "rows"))))
+             (revision (lambda () (assoc-ref (wxz) "revision")))
+             (follows (lambda () (vector->list (value "(stage-follows)")))))
+        (test-equal "follow publishes immediately" 'ok
+          (assq-ref (evaluate "(begin (saved-set! 'wx '((name t) (a 1) (b 2))) (stage-follow! 'wxz 'table 'wx))") 'status))
+        (test-equal "the followed zone is a table authored by the binder"
+          '("table" "claude:abc" (#("a" 1) #("b" 2)))
+          (list (assoc-ref (wxz) "kind") (assoc-ref (wxz) "participant") (rows)))
+        (test-equal "binding in the same evaluation publishes once" 1 (revision))
+        (let ((reply (anonymous "(saved-set! 'wx '((name t) (a 9)))")))
+          (test-equal "an anonymous saved-set! refreshes without an error" '(ok "")
+            (list (assq-ref reply 'status) (out reply)))
+          (test-equal "the zone shows the new data under the binder" '((#("a" 9)) "claude:abc")
+            (list (rows) (assoc-ref (wxz) "participant")))
+          (test-equal "and its revision advanced" 2 (revision)))
+        (test-equal "another participant's saved-set! refreshes too" '(ok (#("a" 5)))
+          (list (assq-ref (as-other "(saved-set! 'wx '((name t) (a 5)))") 'status) (rows)))
+        (let ((before (revision)))
+          (anonymous "(saved-set! 'wx '((name t) (a 5)))")
+          (test-equal "an unchanged saved value does not republish" before (revision)))
+        (test-assert "an anonymous caller cannot bind a zone"
+          (let ((reply (anonymous "(stage-follow! 'qz 'table 'wx)")))
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "caller is anonymous")
+                 (= 1 (length (follows))) (not (zone-of (snapshot) "qz")))))
+        (test-equal "binding needs an existing saved name" 'error
+          (assq-ref (evaluate "(stage-follow! 'qz 'table 'missing)") 'status))
+        (test-assert "another participant cannot unfollow the binder's zone"
+          (let ((reply (as-other "(stage-unfollow! 'wxz)")))
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "claude:abc")
+                 (= 1 (length (follows))))))
+        (test-equal "the binder unfollows" 'ok (assq-ref (evaluate "(stage-unfollow! 'wxz)") 'status))
+        (anonymous "(saved-set! 'wx '((name t) (a 6)))")
+        (test-equal "an unfollowed zone keeps its content" '(#("a" 5)) (rows))
+        (evaluate "(stage-follow! 'wxz 'table 'wx)")
+        (stop!) (start!)
+        (anonymous "(saved-set! 'wx '((name t) (a 7)))")
+        (test-equal "bindings survive a restart" '(#("a" 7)) (rows))
+        (stage 'leave "claude:abc")
+        (let ((reply (anonymous "(saved-set! 'wx '((name t) (a 8)))")))
+          (stage 'readmit "claude:abc")
+          (test-assert "a retired binder's follow reports once and is dropped"
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "follow wxz forbidden")
+                 (null? (follows)))))
+        (test-equal "the dropped binding no longer errors" 'ok
+          (assq-ref (anonymous "(saved-set! 'wx '((name t) (a 9)))") 'status))
+        (evaluate "(begin (saved-set! 'bad '((name t) (a 1))) (stage-follow! 'wxb 'table 'bad))")
+        (let ((reply (anonymous "(saved-set! 'bad 42)")))
+          (test-assert "data invalid for the kind reports and keeps the zone"
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "follow wxb invalid-data")
+                 (equal? '(#("a" 1)) (vector->list (assoc-ref (assoc-ref (zone-of (snapshot) "wxb") "data") "rows")))))))
+      ;; Selection follows the row key across a republish; json-string->scm yields members reversed, so row undoes that.
+      (let* ((sel (lambda () (zone-of (snapshot) "sel")))
+             (outputs (lambda () (assoc-ref (sel) "outputs")))
+             (row (lambda () (reverse (assoc-ref (outputs) "row")))))
+        (evaluate "(stage-publish! 'sel 'table '((name cpu) (a 1) (b 2) (c 3)))")
+        (evaluate "(stage-emit! 'sel 'selection 1)")
+        (evaluate "(stage-publish! 'sel 'table '((name cpu) (c 3) (a 1) (b 9)))")
+        (test-equal "a reordered republish moves the selection with its key and refreshes the row"
+          '(2 (("name" . "b") ("cpu" . 9)))
+          (list (assoc-ref (outputs) "selection") (row)))
+        (test-equal "patching rows keeps the selection on its key" 'ok
+          (assq-ref (evaluate "(stage-patch-rows! 'sel #:upserts '((b 4)) #:deletes '(c))") 'status))
+        (test-equal "the patched row and index are current" '(1 (("name" . "b") ("cpu" . 4)))
+          (list (assoc-ref (outputs) "selection") (row)))
+        (evaluate "(stage-publish! 'sel 'table '((name cpu) (a 1)))")
+        (test-equal "a republish without the selected key clears selection and row" '(#f #f)
+          (list (assoc "selection" (outputs)) (assoc "row" (outputs))))))
+    )
   stop!)
 (system* "rm" "-rf" directory)
 (test-end "stage-isolated")

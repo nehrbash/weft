@@ -227,10 +227,24 @@ refused emit surfaces in the evaluation's `output` and makes its status
 
 A table's `selection` (index) output and a derived `row` output (a record keyed
 by column name, available only when column names are unique) feed an
-inspector's `value` input as `table.row -> inspector.value`. Changing a table's
-rows or columns clears its selection and the derived row output, and the
-delivered value downstream; the same index is never reinterpreted as a fresh
-selection.
+inspector's `value` input as `table.row -> inspector.value`. A republish keeps
+the selection on the row with the same key and re-delivers the new `selection`
+and `row` along their routes (target revisions bump, providers are kept). The key
+is the optional `key` column of the object form
+`{columns: [name], rows: [[cell]], key?: column}` (vectors), else the first
+column when its values are unique in both the old and new data. When the key
+column changed, keys are not unique, or the selected key is gone, the selection,
+the derived row output and the delivered values clear, and the same index is never
+reinterpreted as a fresh selection. A re-delivery that any route rejects falls
+back to that clear; the publish itself never fails downstream. Publishing a zone
+still clears its own routed inputs, so publish dependents before the source.
+
+`patch-rows ZONE UPSERTS DELETES` (sandbox `stage-patch-rows! ID #:upserts
+#:deletes`) changes a keyed table in place: each upsert is a full row replacing
+the row with the same key or appending, each delete is a key value. It needs a
+unique key column, keeps the 1000-row limit, and shares the publish path, so the
+selection, routes and render reports behave as for a publish. Only the zone's
+writer may patch.
 
 A `graph` zone is semantic data; the viewer owns layout:
 `{nodes: [{id, label?}], edges: [{from, to, label?}]}`. At most 64 nodes and 128
@@ -249,6 +263,28 @@ is not directly emittable. Any change to graph content (labels, edges, node set
 or order) clears `selection`, `node` and the downstream values those routes
 supplied; an identical republish keeps them. Stable ids do not promise selection
 retention across edits.
+
+## Live panels and identity
+
+`stage-follow! ID KIND SAVED-NAME #:access` (isolated workspace only) binds zone
+`ID` to a saved value. The host publishes the saved value immediately and again
+in the same evaluation whenever any later evaluation changes that saved value,
+including an anonymous `weft workspace-eval '(saved-set! ...)'` run by a host
+timer. Publishes run under the binder's stored participant id, so the binder's
+credential is needed once, at bind time. At most 16 zones follow; bindings persist
+in the workspace snapshot; `stage-unfollow! ID` (binder only) ends one; a binding
+is dropped, with a reported error, when its binder is retired, its saved value is
+removed or its zone is removed. A saved value the kind rejects reports
+`follow ZONE invalid-data: ...` and leaves the zone unchanged. `(stage-follows)`
+lists bindings. The sandbox has no clock-driven refresh; the host scheduler
+supplies time.
+
+`(whoami)` returns `verified`, `participant`, `session`, `credential-id`,
+`provider` and `reason` for the calling MCP connection, never the credential, and
+`(stage-credential)` returns its `verified` flag. A refused stage write or effect
+proposal names the caller and the reason. The connection is credentialed only
+when it is the `weft-workspace` server the broker injects into a hosted session; a
+second plugin-supplied copy carries no credential.
 
 A route whose field schemas stop matching after a content change stays in the
 route list but is inactive with a reason, and reactivates once compatible.

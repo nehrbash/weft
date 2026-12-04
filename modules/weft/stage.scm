@@ -138,7 +138,11 @@
 
 (define (table-object? x)
   (and (pair? x) (every pair? x)
-       (every (lambda (p) (and (member (->name* (car p)) '("columns" "rows")) (vector? (cdr p)))) x)))
+       (every (lambda (p)
+                (let ((name (->name* (car p))))
+                  (or (and (member name '("columns" "rows")) (vector? (cdr p)))
+                      (and (equal? name "key") (or (string? (cdr p)) (symbol? (cdr p)))))))
+              x)))
 
 (define (->name* x) (cond ((string? x) x) ((symbol? x) (symbol->string x)) (else "")))
 
@@ -153,7 +157,11 @@
                           (values (->items (car all) "table header") (cdr all)))))))
     (unless (<= 1 (length columns) 32) (fail 'invalid-data "table needs 1..32 columns"))
     (unless (<= (length rows) 1000) (fail 'invalid-data "table exceeds 1000 rows"))
-    (let ((columns (map (lambda (c) (->name c "column")) columns)))
+    (let* ((columns (map (lambda (c) (->name c "column")) columns))
+           (key (and (table-object? data) (key-ref data 'key #f)))
+           (key (and key (->name key "table key"))))
+      (when (and key (not (member key columns)))
+        (fail 'invalid-data "table key ~a is not one of the columns" key))
       (check-size
         `(("columns" . ,(list->vector columns))
           ("rows" . ,(list->vector
@@ -162,7 +170,8 @@
                                 (unless (= (length cells) (length columns))
                                   (fail 'invalid-data "table row has ~a cells; expected ~a" (length cells) (length columns)))
                                 (list->vector (map (lambda (c) (scalar c "table cell")) cells))))
-                            rows))))
+                            rows)))
+          ,@(if key `(("key" . ,key)) '()))
         "table"))))
 
 (define field-types '("text" "number" "integer" "choice" "boolean" "checkbox"))
@@ -421,8 +430,8 @@
       (supported 'stats "Up to 16 labelled values."
                  "{items: [{label, value, unit?}]}" '()
                  (records-normalizer "items" `(("label" #t ,(text-limit 128)) ("value" #t ,scalar-value) ("unit" #f ,(text-limit 32))) 16 "stats"))
-      (supported 'table "Rows under a header. Selecting a row emits its index on selection and, when column names are unique, the row as a record on row."
-                 "list of rows; first row is the header; cells are strings, numbers or booleans"
+      (supported 'table "Rows under a header. Selecting a row emits its index on selection and, when column names are unique, the row as a record on row. Republishing keeps the selection on the row with the same key, else clears it; the key is the optional key column, defaulting to a first column whose values are unique."
+                 "list of rows; first row is the header; cells are strings, numbers or booleans; or {columns: [name], rows: [[cell]], key?: column} with vectors"
                  '(("selection" "out" "integer") ("row" "out" "record") ("rows" "in" "table")) normalize-table)
       (supported 'form "Typed input fields. Submitting emits a record keyed by field name on submit."
                  "list of fields: (name label type . options) or ((name . N) (label . L) (type . T) (options . O) (required . #t) (placeholder . P)); type is text|number|integer|choice|boolean; or {fields, submit?}"
@@ -524,6 +533,30 @@
 (define (unique-columns? zone)
   (let ((columns (table-columns zone)))
     (= (length columns) (length (delete-duplicates columns)))))
+
+(define (table-key data)
+  "(NAME . COLUMN-INDEX) of the row key of normalized table DATA, or #f when no column identifies rows uniquely."
+  (let* ((columns (vector->list (assoc-ref data "columns")))
+         (rows (vector->list (assoc-ref data "rows")))
+         (name (or (assoc-ref data "key") (car columns)))
+         (index (list-index (lambda (c) (equal? c name)) columns)))
+    (and index
+         (= (length columns) (length (delete-duplicates columns)))
+         (let ((cells (map (lambda (row) (vector-ref row index)) rows)))
+           (= (length cells) (length (delete-duplicates cells))))
+         (cons name index))))
+
+(define (preserved-selection old data)
+  "Index in table DATA of the row OLD had selected, matched by key, or #f."
+  (let ((selected (assoc-ref (assq-ref old 'outputs) "selection"))
+        (old-data (assq-ref old 'data)))
+    (and (exact-integer? selected)
+         (< -1 selected (vector-length (assoc-ref old-data "rows")))
+         (let ((before (table-key old-data)) (after (table-key data)))
+           (and before after (equal? (car before) (car after))
+                (let ((value (vector-ref (vector-ref (assoc-ref old-data "rows") selected) (cdr before))))
+                  (list-index (lambda (row) (equal? value (vector-ref row (cdr after))))
+                              (vector->list (assoc-ref data "rows")))))))))
 
 (define (port-fields zone name)
   "Declared record schema of port NAME as ((name type required options) ...), or #f when the record is open."
@@ -764,31 +797,95 @@ Invalidating a route deletes the inputs it provided and keeps the route."
     (when (and old (not (can-write-zone? actor old)))
       (fail 'forbidden "zone ~a belongs to ~a and is not shared" id (or (assq-ref old 'participant) "nobody")))
     (when (and (not old) (>= (length (stage-zones stage)) 64)) (fail 'limit "zone limit reached"))
-    (let* ((same-kind? (and old (equal? (assq-ref old 'kind) (symbol->string kind-name))))
-           (reshaped? (and same-kind? (memq kind-name '(table graph)) (not (equal? data (assq-ref old 'data)))))
-           (cleared (if reshaped? (list "selection" (if (eq? 'graph kind-name) "node" "row")) '()))
-           (zone `((id . ,id) (kind . ,(symbol->string kind-name)) (data . ,data)
-                   (revision . ,(+ 1 (if old (assq-ref old 'revision) 0)))
-                   (participant . ,(if old (assq-ref old 'participant) (actor-id actor)))
-                   (access . ,(if old (if (owner? actor) access (assq-ref old 'access)) access))
-                   (inputs . ()) (providers . ())
-                   (outputs . ,(if same-kind?
-                                   (remove (lambda (p) (member (car p) cleared)) (assq-ref old 'outputs))
-                                   '()))))
-           (zones (if old (replace-zone stage zone) (append (stage-zones stage) (list zone))))
-           (pixels (and (eq? kind-name 'image) (image-pixel-bytes zones)))
-           (stale (filter-map (lambda (r)
-                                (and (equal? id (car (assq-ref r 'from)))
-                                     (or (not same-kind?) (member (cadr (assq-ref r 'from)) cleared))
-                                     (assq-ref r 'id)))
-                              (stage-routes stage))))
-      (when (and pixels (> pixels image-pixel-budget))
-        (fail 'limit "images would need ~a RGBA bytes; the stage allows ~a" pixels image-pixel-budget))
-      (values (bump (revalidate
-                      (clear-route-inputs (stage-with stage 'zones zones) stale)
-                      id)
-                    'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
-              (assq-ref zone 'revision)))))
+    (commit-publish stage actor old id kind-name data access)))
+
+(define (publish-zone stage actor old id kind-name data access keep)
+  "STAGE with zone ID set to DATA. KEEP is the table row index to stay selected, or #f to clear a reshaped zone's selection."
+  (let* ((same-kind? (and old (equal? (assq-ref old 'kind) (symbol->string kind-name))))
+         (reshaped? (and same-kind? (memq kind-name '(table graph)) (not (equal? data (assq-ref old 'data)))))
+         (cleared (if (and reshaped? (not keep)) (list "selection" (if (eq? 'graph kind-name) "node" "row")) '()))
+         (derived (if keep '("selection" "row") '()))
+         (zone `((id . ,id) (kind . ,(symbol->string kind-name)) (data . ,data)
+                 (revision . ,(+ 1 (if old (assq-ref old 'revision) 0)))
+                 (participant . ,(if old (assq-ref old 'participant) (actor-id actor)))
+                 (access . ,(if old (if (owner? actor) access (assq-ref old 'access)) access))
+                 (inputs . ()) (providers . ())
+                 (outputs . ,(if same-kind?
+                                 (remove (lambda (p) (or (member (car p) cleared) (member (car p) derived)))
+                                         (assq-ref old 'outputs))
+                                 '()))))
+         (zone (if keep
+                   (derive-outputs (set-field zone 'outputs (set-field (assq-ref zone 'outputs) "selection" keep))
+                                   "selection")
+                   zone))
+         (zones (if old (replace-zone stage zone) (append (stage-zones stage) (list zone))))
+         (pixels (and (eq? kind-name 'image) (image-pixel-bytes zones)))
+         (stale (filter-map (lambda (r)
+                              (and (equal? id (car (assq-ref r 'from)))
+                                   (or (not same-kind?) (member (cadr (assq-ref r 'from)) cleared))
+                                   (assq-ref r 'id)))
+                            (stage-routes stage))))
+    (when (and pixels (> pixels image-pixel-budget))
+      (fail 'limit "images would need ~a RGBA bytes; the stage allows ~a" pixels image-pixel-budget))
+    (values (bump (revalidate
+                    (clear-route-inputs (stage-with stage 'zones zones) stale)
+                    id)
+                  'renders (remove (lambda (r) (equal? id (assq-ref r 'zone))) (stage-renders stage)))
+            zone)))
+
+(define (commit-publish stage actor old id kind-name data access)
+  "Publish DATA as zone ID; a table's selection follows its row key, re-delivering the row to routed inputs.
+A re-delivery a route rejects falls back to clearing the selection, so a publish never fails downstream."
+  (define (finish next zone) (values next (assq-ref zone 'revision)))
+  (let ((keep (and old (eq? 'table kind-name) (equal? (assq-ref old 'kind) "table")
+                   (not (equal? data (assq-ref old 'data)))
+                   (preserved-selection old data))))
+    (define (cleared)
+      (call-with-values (lambda () (publish-zone stage actor old id kind-name data access #f)) finish))
+    (if keep
+        (catch 'stage-error
+          (lambda ()
+            (call-with-values (lambda () (publish-zone stage actor old id kind-name data access keep))
+              (lambda (next zone)
+                (let ((outputs (assq-ref zone 'outputs)))
+                  (call-with-values
+                      (lambda ()
+                        (deliver-outputs next id (filter-map (lambda (name) (assoc name outputs)) '("selection" "row"))))
+                    (lambda (delivered deliveries) (finish delivered zone)))))))
+          (lambda (key code message)
+            (if (eq? code 'limit) (throw key code message) (cleared))))
+        (cleared))))
+
+(define (table-patch old upserts deletes)
+  "Normalized table data for OLD with rows upserted and deleted by key."
+  (let* ((data (assq-ref old 'data))
+         (key (or (table-key data) (fail 'invalid-data "zone ~a needs a unique key column to patch rows; publish it with a key" (assq-ref old 'id))))
+         (width (vector-length (assoc-ref data "columns")))
+         (cell-key (lambda (row) (vector-ref row (cdr key))))
+         (fresh (map (lambda (row)
+                       (let ((cells (->items row "upsert row")))
+                         (unless (= (length cells) width)
+                           (fail 'invalid-data "upsert row has ~a cells; expected ~a" (length cells) width))
+                         (list->vector (map (lambda (c) (scalar c "table cell")) cells))))
+                     (->items upserts "upserts")))
+         (fresh (reverse (delete-duplicates (reverse fresh) (lambda (a b) (equal? (cell-key a) (cell-key b))))))
+         (gone (map (lambda (k) (scalar k "delete key")) (->items deletes "deletes")))
+         (kept (remove (lambda (row) (member (cell-key row) gone)) (vector->list (assoc-ref data "rows"))))
+         (replaced (map (lambda (row)
+                          (or (find (lambda (f) (equal? (cell-key f) (cell-key row))) fresh) row))
+                        kept))
+         (added (remove (lambda (f) (find (lambda (row) (equal? (cell-key row) (cell-key f))) kept))
+                        (remove (lambda (f) (member (cell-key f) gone)) fresh))))
+    (normalize-table `(("columns" . ,(assoc-ref data "columns"))
+                       ("rows" . ,(list->vector (append replaced added)))
+                       ,@(if (assoc-ref data "key") `(("key" . ,(assoc-ref data "key"))) '())))))
+
+(define (op-patch-rows stage actor id upserts deletes)
+  (let* ((id (reference id)) (old (require-zone stage id)))
+    (unless (eq? 'table (zone-kind old)) (fail 'invalid-data "zone ~a is not a table" id))
+    (unless (can-write-zone? actor old)
+      (fail 'forbidden "zone ~a belongs to ~a and is not shared" id (or (assq-ref old 'participant) "nobody")))
+    (commit-publish stage actor old id 'table (table-patch old upserts deletes) (assq-ref old 'access))))
 
 (define (op-remove stage actor id)
   (let* ((id (reference id)) (zone (require-zone stage id)))
@@ -974,6 +1071,31 @@ Invalidating a route deletes the inputs it provided and keeps the route."
     (lambda () (coerce-port to-zone to-port (caddr in) value))
     (lambda (key code message) (fail code "route ~a: ~a" (assq-ref route 'id) message))))
 
+(define (deliver-outputs stage zone-id emitted)
+  "Deliver EMITTED, a list of (port . value) outputs of ZONE-ID, one hop along active routes; (values stage deliveries).
+Nothing changes unless every delivery succeeds."
+  (let ((deliveries '()))
+    (let loop ((routes (stage-routes stage)) (stage stage) (kept '()))
+      (if (null? routes)
+          (values (stage-with stage 'routes (reverse kept)) (reverse deliveries))
+          (let* ((route (car routes))
+                 (from (assq-ref route 'from))
+                 (emission (and (route-active? route) (equal? zone-id (car from)) (assoc (cadr from) emitted))))
+            (if emission
+                (let* ((to-zone (zone-ref stage (car (assq-ref route 'to))))
+                       (to-port (cadr (assq-ref route 'to)))
+                       (delivered (route-delivery route to-zone to-port (zone-port to-zone to-port "in") (cdr emission)))
+                       (to-zone (set-field
+                                  (set-field (set-field to-zone 'inputs (set-field (assq-ref to-zone 'inputs) to-port delivered))
+                                             'providers (set-field (zone-providers to-zone) to-port (assq-ref route 'id)))
+                                  'revision (+ 1 (assq-ref to-zone 'revision)))))
+                  (set! deliveries (cons `(("route" . ,(assq-ref route 'id)) ("zone" . ,(assq-ref to-zone 'id))
+                                          ("port" . ,to-port) ("revision" . ,(assq-ref to-zone 'revision)))
+                                        deliveries))
+                  (loop (cdr routes) (stage-with stage 'zones (replace-zone stage to-zone))
+                        (cons (set-field route 'last delivered) kept)))
+                (loop (cdr routes) stage (cons route kept))))))))
+
 (define (send stage zone-id port raw)
   "Set output PORT of ZONE-ID to RAW and deliver it one hop along active routes; (values stage deliveries).
 Nothing changes unless every delivery succeeds."
@@ -985,28 +1107,8 @@ Nothing changes unless every delivery succeeds."
            (zone (derive-outputs (set-field zone 'outputs (set-field (assq-ref zone 'outputs) port value)) port))
            (emitted (filter-map (lambda (name) (assoc name (assq-ref zone 'outputs)))
                                 (if (and (derived-port zone) (equal? port "selection")) (list port (derived-port zone)) (list port))))
-           (stage (stage-with stage 'zones (replace-zone stage zone)))
-           (deliveries '()))
-      (let loop ((routes (stage-routes stage)) (stage stage) (kept '()))
-        (if (null? routes)
-            (values (stage-with stage 'routes (reverse kept)) (reverse deliveries))
-            (let* ((route (car routes))
-                   (from (assq-ref route 'from))
-                   (emission (and (route-active? route) (equal? zone-id (car from)) (assoc (cadr from) emitted))))
-              (if emission
-                  (let* ((to-zone (zone-ref stage (car (assq-ref route 'to))))
-                         (to-port (cadr (assq-ref route 'to)))
-                         (delivered (route-delivery route to-zone to-port (zone-port to-zone to-port "in") (cdr emission)))
-                         (to-zone (set-field
-                                    (set-field (set-field to-zone 'inputs (set-field (assq-ref to-zone 'inputs) to-port delivered))
-                                               'providers (set-field (zone-providers to-zone) to-port (assq-ref route 'id)))
-                                    'revision (+ 1 (assq-ref to-zone 'revision)))))
-                    (set! deliveries (cons `(("route" . ,(assq-ref route 'id)) ("zone" . ,(assq-ref to-zone 'id))
-                                            ("port" . ,to-port) ("revision" . ,(assq-ref to-zone 'revision)))
-                                          deliveries))
-                    (loop (cdr routes) (stage-with stage 'zones (replace-zone stage to-zone))
-                          (cons (set-field route 'last delivered) kept)))
-                  (loop (cdr routes) stage (cons route kept)))))))))
+           (stage (stage-with stage 'zones (replace-zone stage zone))))
+      (deliver-outputs stage zone-id emitted))))
 
 (define (op-input stage actor generation zone-id revision port value)
   (require-owner actor "stage input")
@@ -1146,6 +1248,7 @@ Nothing changes unless every delivery succeeds."
       (('publish id kind data) (op-publish stage actor id kind data #f))
       (('publish id kind data access) (op-publish stage actor id kind data access))
       (('remove id) (op-remove stage actor id))
+      (('patch-rows id upserts deletes) (op-patch-rows stage actor id upserts deletes))
       (('layout epoch entries) (op-layout (drive stage actor epoch) actor epoch entries))
       (('connect epoch id fz fp tz tp) (op-connect (drive stage actor epoch) actor epoch id fz fp tz tp))
       (('disconnect epoch id) (op-disconnect (drive stage actor epoch) actor epoch id))

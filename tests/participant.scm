@@ -1,4 +1,4 @@
-(use-modules (weft acp) (srfi srfi-1) (srfi srfi-64) (json))
+(use-modules (weft acp) (srfi srfi-1) (srfi srfi-13) (srfi srfi-64) (json))
 
 (test-begin "participant")
 (define runner (test-runner-current))
@@ -195,6 +195,73 @@
           (not (entry-named (servers-of "session/new") "weft-workspace")))
         (setenv "WEFT_EXECUTABLE" executable)))
     (lambda ()
+      (acp-close broker)
+      (set! broker saved)
+      (chdir directory))))
+
+;; Three hosted sessions: reloads and failures never leave another session with a stale or missing credential.
+(let ((saved broker) (three-directory (canonicalize-path (mkdtemp "/tmp/weft-participant-three-XXXXXX"))))
+  (set! broker (make-acp-broker #f))
+  (set! cursors '())
+  (define (failure-text thunk)
+    (catch #t (lambda () (thunk) "") (lambda (key . args) (object->string args))))
+  (dynamic-wind
+    (lambda () (chdir three-directory))
+    (lambda ()
+      (call `(("op" . "profile-put") ("name" . "agent") ("cwd" . ,three-directory) ("provider" . "claude")
+              ("argv" . #("guile" "--no-auto-compile" ,fixture))))
+      (let* ((clients (map (lambda (n) (let ((c (open-client))) (initialize c) c)) '(1 2 3)))
+             (minted (map (lambda (client n)
+                            (let ((id (new client (format #f "t~a" n))))
+                              (cons id (credential-in (servers-of "session/new") "weft-workspace"))))
+                          clients '(1 2 3)))
+             (credentials (map cdr minted))
+             (participant-of (lambda (credential) (get (verify credential) "participant"))))
+        (test-equal "three sessions hold three distinct valid credentials" 3
+          (length (delete-duplicates (map participant-of credentials))))
+        (send (car clients) "crash" "session/prompt"
+              `(("sessionId" . ,(car (car minted))) ("prompt" . #((("type" . "text") ("text" . "crash"))))))
+        (response (car clients) "crash")
+        (test-assert "a stale credential after provider failure names the revocation"
+          (string-contains (failure-text (lambda () (verify (car credentials)))) "revoked"))
+        (let ((reloaded
+               (map (lambda (entry)
+                      (let ((client (open-client)))
+                        (initialize client)
+                        (send client "load" "session/load"
+                              `(("sessionId" . ,(car entry)) ("cwd" . "/x") ("mcpServers" . #())))
+                        (response client "load")
+                        (credential-in (servers-of "session/load") "weft-workspace")))
+                    minted)))
+          (test-equal "every reloaded session verifies at the same time" 3
+            (length (delete-duplicates (map participant-of reloaded))))
+          (for-each (lambda (old)
+                      (test-assert "a pre-failure credential stays rejected"
+                        (not (string-null? (failure-text (lambda () (verify old)))))))
+                    credentials))))
+    (lambda ()
+      (acp-close broker)
+      (set! broker saved)
+      (chdir directory))))
+
+;; Without a weft executable no workspace server is injected, and the omission is reported.
+(let ((saved broker) (bare-directory (canonicalize-path (mkdtemp "/tmp/weft-participant-bare-XXXXXX"))))
+  (set! broker (make-acp-broker #f))
+  (set! cursors '())
+  (dynamic-wind
+    (lambda () (chdir bare-directory) (setenv "WEFT_EXECUTABLE" "/nonexistent/weft"))
+    (lambda ()
+      (call `(("op" . "profile-put") ("name" . "agent") ("cwd" . ,bare-directory) ("provider" . "claude")
+              ("argv" . #("guile" "--no-auto-compile" ,fixture))))
+      (let ((client (open-client)) (report #f))
+        (initialize client)
+        (set! report (with-error-to-string (lambda () (new client "b1"))))
+        (test-assert "session/new carries no workspace server and so no credential"
+          (not (entry-named (servers-of "session/new") "weft-workspace")))
+        (test-assert "the omission is reported on stderr"
+          (string-contains report "were not injected"))))
+    (lambda ()
+      (setenv "WEFT_EXECUTABLE" executable)
       (acp-close broker)
       (set! broker saved)
       (chdir directory))))

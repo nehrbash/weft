@@ -13,26 +13,41 @@
 (define participant-verifier
   (make-parameter #f))
 
+(define (caught-message key args)
+  "The message of a caught exception, bounded, for a diagnosis the caller may see."
+  (let ((text (catch #t
+                (lambda ()
+                  (if (and (eq? key 'misc-error) (>= (length args) 3) (string? (cadr args)))
+                      (apply format #f (cadr args) (caddr args))
+                      (symbol->string key)))
+                (lambda _ "verification failed"))))
+    (if (> (string-length text) 200) (substring text 0 200) text)))
+
 (define (caller-context request code)
   "Host-verified context for the envelope credential, or #f when none was presented.
 The verifier returns the broker's alist (participant, sessionId, provider, credentialId,
-owner). A presented credential that fails yields ((\"verified\" . #f) (\"error\" . TEXT)) so
-the evaluator can refuse privileged work rather than treat the caller as a named agent."
+owner). A presented credential that fails yields ((\"verified\" . #f) (\"reason\" . WHY)
+(\"error\" . TEXT)), with WHY rejected or owner-mismatch, so the evaluator can refuse privileged
+work and say why rather than treat the caller as a named agent."
   (let ((credential (assoc-ref request "credential"))
         (verify (participant-verifier)))
     (and verify (string? credential) (not (string-prefix? "WEFT-OWNER " code))
          (catch #t
            (lambda ()
              (let ((context (verify credential)))
-               (if (and (list? context) (pair? context) (string? (assoc-ref context "participant"))
-                        (let ((expected (assoc-ref request "expectedOwner")))
-                          (or (not expected) (equal? expected (assoc-ref context "owner")))))
-                   (acons "verified" #t context)
-                   '(("verified" . #f)
-                     ("error" . "Participant credential was not accepted")))))
+               (cond
+                ((not (and (list? context) (pair? context) (string? (assoc-ref context "participant"))))
+                 '(("verified" . #f) ("reason" . "rejected")
+                   ("error" . "Participant credential was not accepted")))
+                ((let ((expected (assoc-ref request "expectedOwner")))
+                   (and expected (not (equal? expected (assoc-ref context "owner")))))
+                 '(("verified" . #f) ("reason" . "owner-mismatch")
+                   ("error" . "Participant credential belongs to a different broker owner than this connection expects")))
+                (else (acons "verified" #t context)))))
            (lambda (key . args)
-             '(("verified" . #f)
-               ("error" . "Participant credential could not be verified")))))))
+             `(("verified" . #f) ("reason" . "rejected")
+               ("error" . ,(string-append "Participant credential could not be verified: "
+                                          (caught-message key args)))))))))
 
 ;; JSON arrays arrive as vectors; the Scheme side builds lists.
 (define (json-items value)
@@ -42,6 +57,24 @@ the evaluator can refuse privileged work rather than treat the caller as a named
 
 (define (bounded-string? value limit)
   (and (string? value) (<= 1 (string-length value) limit)))
+
+(define identity-keys '("verified" "participant" "session" "credential-id" "provider" "reason"))
+
+(define (decode-identity value)
+  "Bounded plain-data identity of the calling connection; unknown keys are dropped, anything else malformed refuses."
+  (unless (and (list? value) (pair? value) (every pair? value) (<= (length value) 16))
+    (error "Invalid trusted context"))
+  (filter-map
+   (lambda (entry)
+     (let ((key (car entry)) (v (cdr entry)))
+       (and (string? key) (member key identity-keys)
+            (begin
+              (unless (if (equal? key "verified")
+                          (boolean? v)
+                          (and (string? v) (<= (string-length v) (if (equal? key "reason") 512 256))))
+                (error "Invalid trusted context"))
+              (cons (string->symbol key) v)))))
+   value))
 
 (define (decode-trusted value)
   "Validated private context from the host's `trusted` request key, as symbol-keyed data.
@@ -53,6 +86,7 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
     ((not (and (list? value) (every pair? value))) (error "Invalid trusted context"))
     (else
      (let ((actor (field "actor"))
+           (identity (field "identity"))
            (retired (json-items (or (field "retired") '#())))
            (dormant (json-items (or (field "dormant-advice") '#())))
            (directory (json-items (or (field "directory") '#()))))
@@ -78,6 +112,7 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
          (unless (every (lambda (owner) (<= (count (lambda (o) (equal? o owner)) owners) 32)) owners)
            (error "Invalid trusted context")))
        `(,@(if actor `((actor . ,actor)) '())
+         ,@(if identity `((identity . ,(decode-identity identity))) '())
          (retired . ,retired)
          ,@(if (null? dormant) '()
                `((dormant-advice . ,(map (lambda (record)

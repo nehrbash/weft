@@ -1,4 +1,4 @@
-(use-modules (weft daemon) (ice-9 ftw) (rnrs bytevectors) (srfi srfi-64))
+(use-modules (weft daemon) (ice-9 ftw) (rnrs bytevectors) (srfi srfi-13) (srfi srfi-64))
 
 (test-begin "daemon")
 (define runner (test-runner-current))
@@ -230,5 +230,39 @@
       (for-each (lambda (name) (let ((f (string-append real-directory "/" name))) (when (file-exists? f) (delete-file f))))
                 (or (scandir real-directory (lambda (n) (not (member n '("." ".."))))) '()))
       (rmdir real-directory))))
+;; Caller identity: what the host learns about the envelope credential, and the private identity it forwards.
+(let* ((caller-context (@@ (weft daemon) caller-context))
+       (decode-trusted (@@ (weft daemon) decode-trusted))
+       (good '(("participant" . "claude:abc") ("sessionId" . "s1") ("credentialId" . "cid") ("owner" . "me")))
+       (verify (lambda (credential)
+                 (cond ((equal? credential "good") good)
+                       ((equal? credential "malformed") '())
+                       (else (error "Invalid participant credential")))))
+       (context (lambda (request)
+                  (parameterize ((participant-verifier verify)) (caller-context request "(+ 1 2)"))))
+       (identity (lambda (identity) (assq-ref (decode-trusted `(("identity" . ,identity))) 'identity))))
+  (test-equal "no credential presented stays anonymous" #f (context '()))
+  (let ((rejected (context '(("credential" . "bad")))))
+    (test-equal "a rejected credential is unverified with reason rejected" '(#f "rejected")
+      (list (assoc-ref rejected "verified") (assoc-ref rejected "reason")))
+    (test-assert "and carries the broker's message"
+      (string-contains (assoc-ref rejected "error") "Invalid participant credential")))
+  (test-equal "a verifier answer without a participant is rejected" "rejected"
+    (assoc-ref (context '(("credential" . "malformed"))) "reason"))
+  (let ((mismatch (context '(("credential" . "good") ("expectedOwner" . "someone-else")))))
+    (test-equal "a different broker owner is unverified with reason owner-mismatch" '(#f "owner-mismatch")
+      (list (assoc-ref mismatch "verified") (assoc-ref mismatch "reason"))))
+  (let ((accepted (context '(("credential" . "good") ("expectedOwner" . "me")))))
+    (test-equal "a good credential is verified" '(#t "claude:abc")
+      (list (assoc-ref accepted "verified") (assoc-ref accepted "participant"))))
+  (test-equal "a valid identity is accepted and unknown keys are dropped"
+    '((verified . #t) (participant . "claude:abc") (reason . "joined"))
+    (identity '(("verified" . #t) ("participant" . "claude:abc") ("reason" . "joined") ("bogus" . "x"))))
+  (test-error "a non-alist identity is refused" #t (identity "claude:abc"))
+  (test-error "an oversized identity string is refused" #t
+    (identity `(("verified" . #t) ("participant" . ,(make-string 300 #\a)))))
+  (test-error "a non-boolean verified flag is refused" #t (identity '(("verified" . "yes"))))
+  (test-equal "an absent identity stays absent" #f
+    (assq-ref (decode-trusted '(("actor" . "claude:abc"))) 'identity)))
 (test-end "daemon")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

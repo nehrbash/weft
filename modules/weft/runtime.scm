@@ -10,6 +10,8 @@
   #:use-module (weft advice)
   #:use-module (weft stage)
   #:use-module (weft guide)
+  #:use-module (weft sandbox)
+  #:use-module (ice-9 exceptions)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 match)
@@ -17,7 +19,7 @@
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns identity)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -38,7 +40,8 @@
   ;; (fresh . VIEW) when the host mirrored it during this evaluation, (armed . VIEW) for the next one.
   (effect-view workspace-effect-view set-workspace-effect-view!)
   (guide workspace-guide set-workspace-guide!)
-  (ns workspace-ns))
+  (ns workspace-ns)
+  (identity workspace-identity set-workspace-identity!))
 
 ;; Isolated workspaces split evaluation into a base module (Weft API and sandbox builtins),
 ;; a legacy namespace (saved data and code) and one module per verified participant.
@@ -168,6 +171,29 @@
   (let ((deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
     (for-each (lambda (entry) (recover-saved! workspace entry #:deadline deadline)) (workspace-saved workspace))))
 
+;; Host-computed description of the calling connection: bounded plain data, never the credential itself.
+(define identity-fields '(verified participant session credential-id provider reason))
+
+(define (valid-identity? identity)
+  (and (list? identity) (every pair? identity) (<= (length identity) 8)
+       (every (lambda (entry)
+                (and (memq (car entry) identity-fields)
+                     (if (eq? 'verified (car entry))
+                         (boolean? (cdr entry))
+                         (and (string? (cdr entry)) (<= (string-length (cdr entry)) 512)))))
+              identity)))
+
+(define (identity-record workspace)
+  "What the host verified about the calling connection, for whoami and workspace-state."
+  (let ((identity (workspace-identity workspace)))
+    (define (field key) (and identity (assq-ref identity key)))
+    `((verified . ,(and (field 'verified) (field 'participant) #t))
+      (participant . ,(field 'participant))
+      (session . ,(field 'session))
+      (credential-id . ,(field 'credential-id))
+      (provider . ,(field 'provider))
+      (reason . ,(or (field 'reason) "no identity was reported for this call")))))
+
 ;; The trusted context comes from the host's private request field; anything malformed refuses the evaluation.
 (define (apply-trusted! workspace trusted)
   (let ((ns (workspace-ns workspace)))
@@ -178,6 +204,7 @@
     (set-ns-advice-removed! ns '())
     (set-ns-dormant! ns '())
     (set-ns-directory! ns (make-hash-table))
+    (set-workspace-identity! workspace #f)
     (cond
       ((not trusted) (set-ns-actor! ns #f))
       (else
@@ -185,8 +212,10 @@
        (let* ((actor (trusted-ref trusted 'actor))
               (retired (or (trusted-ref trusted 'retired) '()))
               (directory (or (trusted-ref trusted 'directory) '()))
-              (dormant (or (trusted-ref trusted 'dormant-advice) '())))
+              (dormant (or (trusted-ref trusted 'dormant-advice) '()))
+              (identity (trusted-ref trusted 'identity)))
          (unless (and (or (not actor) (valid-name? actor))
+                      (or (not identity) (valid-identity? identity))
                       (list? retired) (<= (length retired) participant-module-limit) (every valid-name? retired)
                       (list? dormant) (<= (length dormant) 128) (every valid-dormant-record? dormant)
                       (list? directory) (<= (length directory) shared-total-limit)
@@ -196,6 +225,7 @@
                              (delete-duplicates (map (lambda (r) (trusted-ref r 'owner)) directory))))
            (error "Invalid trusted context"))
          (set-ns-dormant! ns (map normalize-dormant dormant))
+         (set-workspace-identity! workspace (and identity (copy-data identity)))
          (set-ns-actor! ns (and actor (not (member actor retired)) actor))
          (for-each (lambda (id) (hash-remove! (ns-participants ns) id)) retired)
          (for-each (lambda (record)
@@ -323,7 +353,8 @@
     (authority . ,(if (workspace-isolated? workspace) 'isolated 'local-user))
     (sandbox . ,(workspace-isolated? workspace))
     ,@(if (workspace-ns workspace)
-          `((quarantined . ,(copy-data (ns-quarantined (workspace-ns workspace))))
+          `((identity . ,(identity-record workspace))
+            (quarantined . ,(copy-data (ns-quarantined (workspace-ns workspace))))
             (dormant-advice . ,(copy-data (dormant-view (workspace-ns workspace)))))
           '())))
 
@@ -332,17 +363,17 @@
   (append
     '((discovery . "Find functions by evaluating code. (workspace-functions #:prefix \"stage-\" #:limit 32) returns total, returned, remaining, next, truncated and entries of (name origin kind summary), sorted by name, never values; when remaining is positive pass next as #:after for the next page. (workspace-describe 'stage-emit!) returns origin, kind, signature, arity and documentation. Origin weft is a Weft function, user-defined is a workspace-defined binding, redefined replaced a built-in or Weft name, built-in is ordinary Scheme; origin describes the binding now and says nothing about who defined it. (procedure-documentation f) reads a docstring, and a docstring in a saved definition survives restart. workspace-help lists topics; workspace-functions lists bindings.")
       (namespaces . "In the isolated workspace each verified participant has its own namespace: a define lands there, so two participants can use the same name without collision. Anonymous sessions share one namespace with no authority. Saved definitions and data (saved-define!, saved-set!) live in one explicitly shared, last-write-wins legacy namespace that every participant can read by bare name; saved names cannot reuse a Weft API or built-in name. A saved expression runs as (let () EXPRESSION) and must yield exactly one value; it may use only the API, built-ins and other saved names, so a participant-private helper fails at its first call: bundle helpers inside the expression. On restart an entry that no longer evaluates, or whose name is now an API name, is quarantined with its payload kept (workspace-state shows quarantined). (forget! 'name) unbinds a name in your namespace for new lookups only; a function that already resolved it keeps working, and a later local define does not rebind code that already ran through an import. (share! 'name) publishes your documented procedure as OWNER/name (32 per participant); (shared-call 'OWNER/name arg ...) copies plain-data arguments in and the single plain-data result out and drops effect authority by blocking Weft write APIs for effects, stage, saved values, zones, messages and advice. This does not make Scheme execution pure: closures and mutable legacy values can still change in memory. Bare-binding mutations are ephemeral; saved expressions restore on restart. (unshare! 'name) withdraws one. If the evaluation that shares or re-shares a name fails, the name ends unshared and the previous closure is not restored; share again after fixing it. Advice handlers must be saved definitions; command-invoke resolves your namespace, then the saved one, then the API.")
-      (stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit source PNG bytes; the owner's viewer fetches them by hash. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Changing a table's rows or columns clears its index selection and the derived row output, and clears are absence, never null. A graph takes {nodes: [{id, label?}], edges: [{from, to, label?}]} with at most 64 nodes and 128 edges; the viewer chooses layout. For example (stage-publish! 'deps 'graph '((nodes ((id . \"app\")) ((id . \"db\"))) (edges ((from . \"app\") (to . \"db\"))))). Emit a current node id string on selection; graph.node carries {id, label, in_degree, out_degree} to an inspector or compatible form. Content changes clear graph selection and its delivered node record; identical content preserves them. Stage input, answers and render reports are owner-channel only.")
-      (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change.")
+      (stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit source PNG bytes; the owner's viewer fetches them by hash. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Republishing a table keeps its selection and derived row on the row with the same key, re-delivering the row to routed inputs; the key is an optional column named in {columns, rows, key} data (vectors), else the first column when its values are unique. When that row is gone or no key identifies rows, the selection and derived row clear, and clears are absence, never null. (stage-patch-rows! 'id #:upserts '((\"a\" 1)) #:deletes '(\"b\")) changes keyed rows in place. Publish zones that receive routed inputs before the source table, since publishing a zone clears its routed inputs. Live panels: (stage-follow! 'id 'table 'saved-name) keeps zone id published from saved value saved-name, so any later (saved-set! 'saved-name ...) by anyone, including an anonymous `weft workspace-eval` run from a host timer, republishes it under your authority in the same evaluation; (stage-unfollow! 'id) ends it. The sandbox has no clock-driven refresh, so the host's scheduler supplies time. (whoami) reports whether this connection is a verified participant and why not; check it before writing, and use the weft-workspace server, not the plugin_mcp copy, in hosted sessions. A graph takes {nodes: [{id, label?}], edges: [{from, to, label?}]} with at most 64 nodes and 128 edges; the viewer chooses layout. For example (stage-publish! 'deps 'graph '((nodes ((id . \"app\")) ((id . \"db\"))) (edges ((from . \"app\") (to . \"db\"))))). Emit a current node id string on selection; graph.node carries {id, label, in_degree, out_degree} to an inspector or compatible form. Content changes clear graph selection and its delivered node record; identical content preserves them. Stage input, answers and render reports are owner-channel only.")
+      (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change. Isolated sandbox additions: set! assigns local bindings only (let, named let, do, lambda parameters, internal define), so share mutable state through a (make-variable v) cell or saved-set!; (random N) and (seed->random-state SEED) give a private stream, with (random N STATE) reproducible; (current-time) is epoch seconds and (current-time-ms) epoch milliseconds, read-only; exact, inexact, the pure srfi-1 list procedures (fold, reduce, find, any, every, take, drop, last, filter-map, delete-duplicates, list-index and friends), vector-map, vector-for-each, let-values, receive, gmtime and strftime are bound. An unbound variable error lists every unbound name in the rest of the source with spelling suggestions, found statically, so a name in a branch not taken is listed too.")
       (saved . "(saved-set! 'name value) persists data; (saved-ref 'name) reads it, returning #f when absent or an optional fallback argument. (saved-cas! 'name expected replacement) atomically updates an existing saved value only if equal? to expected, returning #t or #f on conflict; re-read on conflict. saved-define! takes a name and quoted expression; saved-list inspects definitions; saved-remove! stops restoring one. Recovery evaluates saved expressions: keep them free of external effects. %weft-messages is reserved for the shared inbox.")
       (zones . "(zone-set! 'name TYPE DATA) publishes a zone. Examples: (zone-set! 'status 'text \"Ready\"), (zone-set! 'passed 'metric 5), (zone-set! 'checks 'table '((case result) (one pass))), (zone-set! 'flow 'wiring '((build test))). Metric accepts one number or string, not an alist; use a table for multiple counts. (zone-ref 'name) reads data, returning #f when absent or an optional fallback. zone-list lists zones; zone-remove! removes one.")
-      (collaboration . "Use the same endpoint: weft-workspace and trusted weft have separate state. (message-post! 'alice 'bob \"review ready\") adds a peer message without starting a turn or requiring approval. (message-inbox 'bob 0) returns (id sender text) entries after cursor 0. Evaluation is serialized: read once and return; wait OUTSIDE evaluate so peers can write. Never sleep or poll in a Scheme loop. Retains the latest 128 messages across recipients, 4096 characters each. Sender names are cooperative labels, not authenticated identities. Messages do not wake an idle agent; to be woken, run `weft wait --workspace NAME CURSOR` as a background shell command. To learn when a peer finishes a turn, use watch! on the trusted endpoint (workspace-help 'watch); Claude Code sessions may instead message each other natively. Use saved-set!/saved-ref for shared structured data and zone-set!/zone-ref for visible results.")
+      (collaboration . "Use the same endpoint: weft-workspace and trusted weft have separate state. (message-post! 'alice 'bob \"review ready\") adds a peer message without starting a turn or requiring approval. (message-inbox 'bob 0) returns (id sender text) entries after cursor 0. Evaluation is serialized: read once and return; wait outside evaluate. Never sleep or poll in a Scheme loop. Retains the latest 128 messages across recipients, 4096 characters each. Sender names are unauthenticated labels. Messages do not wake an idle agent; to be woken, run `weft wait --workspace NAME CURSOR` as a background shell command. To learn when a peer finishes, use watch! on the trusted endpoint (workspace-help 'watch). Use saved-set!/saved-ref for shared structured data and zone-set!/zone-ref for visible results. (whoami) shows whether you are a verified participant; use weft-workspace, not plugin_mcp.")
       (advice . "advice-add! takes a name, target, before/after/around kind, and procedure symbol. Targets include workspace-evaluate, workspace-tick and command-invoke targets. Around advice receives a zero-argument next procedure followed by the arguments. Use advice-list and advice-remove! to inspect or remove it. In the isolated workspace, advice whose handler no longer resolves after a restart is dormant: (advice-dormant) and workspace-state list it with a reason, and (advice-remove! 'name) deletes it.")
       (limits . "Results are bounded. Evaluation accepts a deadline up to 50 seconds. Retain large values and retrieve summaries."))
     (if (workspace-isolated? workspace)
         '((authority . "Restricted Scheme in a Bubblewrap worker: no home directory or host network. The trusted maintenance endpoint is separate and has local-user authority.")
           (agents . "Call the agent-list MCP tool with {} to discover hosted conversations in this workspace. The connection supplies the scope. Results distinguish active turns, idle sessions and retained history. This read-only host operation does not grant the Scheme worker broker access.")
-          (effects . "effect-propose! takes notify/write-file/run/session-send and a payload. Notify takes text; write-file takes (absolute-path text) and creates a new file; run takes (absolute-cwd argv); session-send takes (target prompt), where target is an ACP buffer name or codex:THREAD-ID. The owner reviews exact content in weft-console. A proposal is not permission and does not execute automatically. It returns the host proposal id and needs a verified participant credential; anonymous sessions are refused. (effect-status ID) returns any retained proposal of yours: state (queued, pending, executing, completed, failed, rejected or interrupted), times, and a receipt preview of up to 1024 characters with receipt-length and receipt-truncated. (effect-list) pages your proposals newest first, 32 at a time; pass #:before ID for older ones. These calls never return other participants' proposals, but shared code or advice that runs inside your evaluation can observe what you read. Decisions advance the look revision, so the wait tool wakes on them.")
+          (effects . "effect-propose! takes notify/write-file/run/session-send and a payload. Notify takes text; write-file takes (absolute-path text) and creates a new file; run takes (absolute-cwd argv); session-send takes (target prompt), where target is an ACP buffer name or codex:THREAD-ID. The owner reviews exact content in weft-console. A proposal is not permission and does not execute automatically. It returns the host proposal id and needs a verified participant credential; anonymous sessions are refused, and (whoami) says whether yours is verified and why not. (effect-status ID) returns any retained proposal of yours: state (queued, pending, executing, completed, failed, rejected or interrupted), times, and a receipt preview of up to 1024 characters with receipt-length and receipt-truncated. (effect-list) pages your proposals newest first, 32 at a time; pass #:before ID for older ones. These calls never return other participants' proposals, but shared code or advice that runs inside your evaluation can observe what you read. Decisions advance the look revision, so the wait tool wakes on them.")
           (recovery . "The workspace broker saves explicit definitions, values and zones. Ordinary definitions last until worker restart. Approvals are single-use; interrupted effects are never automatically replayed."))
         '((authority . "Trusted local-user REPL. It is not protected by the isolated workspace's approval gate.")
           (tools . "(tool-define! 'name \"description\" procedure #:properties '((arg (type . \"string\") (description . \"...\"))) #:required '(arg)) exposes PROCEDURE as a typed MCP tool beside evaluate. Types: string, integer, number, boolean; a string may add (enum . #(\"a\" \"b\")). Arguments pass positionally in property order; trailing absent ones are dropped. tool-list and tool-remove! inspect and remove; tool-call invokes one as MCP would. Tools are not snapshotted: define them from the initializer.")
@@ -490,6 +521,19 @@
           (find (lambda (d) (equal? name (assoc-ref d "id"))) (vector->list (assoc-ref (stage-view) "decisions"))))))
     (bind 'stage-publish!
       (lambda* (id kind data #:key access) (if access (stage-call 'publish id kind data access) (stage-call 'publish id kind data))))
+    (bind 'stage-patch-rows!
+      (lambda* (id #:key (upserts '()) (deletes '())) (stage-call 'patch-rows id upserts deletes)))
+    (when ns
+      (bind 'stage-follow!
+        (lambda* (id kind saved-name #:key access)
+          (unless (and (symbol? saved-name) (assq saved-name (workspace-saved workspace)))
+            (error "stage-follow! needs an existing saved name; call saved-set! first" saved-name))
+          (stage-call 'follow id kind saved-name (or access 'creator))))
+      (bind 'stage-unfollow! (lambda (id) (stage-call 'unfollow id)))
+      (bind 'stage-follows
+        (lambda ()
+          (guard! workspace "stage-follows")
+          (copy-data (or (assoc-ref (stage-view) "follows") '#())))))
     (bind 'stage-remove! (lambda (id) (stage-call 'remove id)))
     (bind 'stage-emit!
       (lambda* (zone port value #:optional expected-revision)
@@ -695,6 +739,8 @@
                 (receipt . #f) (receipt-length . #f) (receipt-truncated . #f)))
             (workspace-effects workspace))))
     (define (own) (append (queued) (assq-ref (view) 'proposals)))
+    (module-define! module 'whoami (lambda () (copy-data (identity-record workspace))))
+    (module-define! module 'stage-credential (lambda () (assq-ref (identity-record workspace) 'verified)))
     (module-define! module '%effects-mirror!
       (lambda (data)
         (guard! workspace "%effects-mirror!")
@@ -708,7 +754,8 @@
       (lambda (type payload)
         (guard! workspace "effect-propose!")
         (unless (assq-ref (view) 'participant)
-          (error "effect-propose! refused: this session has no verified participant credential, so the proposal could not be attributed. Anonymous sessions may read but not propose; reconnect through the Weft broker."))
+          (error (format #f "effect-propose! refused: this session has no verified participant credential (~a), so the proposal could not be attributed. Call (whoami) to check; anonymous sessions may read but not propose. Use the credentialed weft-workspace server, or reconnect through the Weft broker."
+                         (assq-ref (identity-record workspace) 'reason))))
         (unless (and (memq type '(notify write-file run session-send))
                      (data? payload) (< (length (workspace-effects workspace)) 32))
           (error "Invalid effect proposal or proposal limit reached"))
@@ -729,7 +776,7 @@
                           external-persistence?)
   "Create a trusted, process-local Scheme workspace."
   (letrec* ((name (list 'workspace (gensym "session-")))
-         (module (if isolated? (make-sandbox-module all-pure-and-impure-bindings)
+         (module (if isolated? (make-sandbox-module (append all-pure-and-impure-bindings sandbox-extra-bindings))
                      (resolve-module name)))
          (generation (format #f "~a-~a" (getpid) (gettimeofday)))
          (manager (make-job-manager))
@@ -740,7 +787,7 @@
          (ns (and isolated? (make-namespaces module)))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f #f #f ns)))
+                                     external-persistence? stage #f '() #f #f #f ns #f)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -749,6 +796,7 @@
     (if isolated?
         (begin
           (module-define! module 'format format)
+          (install-sandbox-extras! module)
           (for-each (lambda (name) (module-remove! module name))
                     '(job-start job-list job-status job-wait job-cancel job-forget
                       tool-define! tool-list tool-remove! tool-call))
@@ -835,10 +883,14 @@
 (define (evaluate-source workspace code result-port)
   ;; Interpret rather than compile: each Guile compile registers a GC root set
   ;; that is never freed, and libgc aborts the daemon after about 1750 of them.
-  (let ((module (workspace-eval-module workspace)))
+  (let ((module (workspace-eval-module workspace))
+        (port (open-input-string code))
+        (seen '()))
     (with-exception-handler
       (lambda (exception)
-        (write exception result-port)
+        (let ((report (and (pair? seen) (workspace-isolated? workspace)
+                           (unbound-report exception (reverse seen) port module))))
+          (if report (display report result-port) (write exception result-port)))
         'error)
       (lambda ()
         (call-with-values
@@ -846,11 +898,12 @@
             (save-module-excursion
               (lambda ()
                 (set-current-module module)
-                (let ((port (open-input-string code)))
-                  (let loop ((results (list *unspecified*)))
-                    (let ((form (read port)))
-                      (if (eof-object? form)
-                          (apply values results)
+                (let loop ((results (list *unspecified*)))
+                  (let ((form (read port)))
+                    (if (eof-object? form)
+                        (apply values results)
+                        (begin
+                          (set! seen (cons form seen))
                           (loop (call-with-values (lambda () (eval form module)) list)))))))))
           (lambda results
             (write (if (= 1 (length results)) (car results) results) result-port)
@@ -891,13 +944,14 @@
     (when (workspace-isolated? workspace)
       (install-effect-bindings! workspace)
       (when (workspace-guide workspace)
-        (guide-rebound! (workspace-guide workspace) '(effect-propose! effect-list effect-status))))
+        (guide-rebound! (workspace-guide workspace) '(effect-propose! effect-list effect-status whoami stage-credential))))
     (let* ((participant (and (workspace-ns workspace) (ns-actor (workspace-ns workspace))))
            (status (dynamic-wind
                     (lambda () #t)
                     (lambda () (evaluate-with-ports workspace code seconds output result-port))
                     (lambda ()
                       (set-workspace-actor! workspace #f)
+                      (set-workspace-identity! workspace #f)
                       (when (workspace-ns workspace) (set-ns-actor! (workspace-ns workspace) #f))
                       ;; A mirror serves exactly the evaluation after it, never a later caller.
                       (set-workspace-effect-view! workspace

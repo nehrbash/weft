@@ -497,6 +497,93 @@
     (assq-ref (val wm "B" "(saved-list)" #:directory '(("A" "mutate"))) 'legacy-data))
   (workspace-close wm))
 
+;; Stage follow bindings queue a host operation and check the saved name first.
+(test-equal "stage-follow! queues (follow id kind saved access)" '((follow z table q creator))
+  (decode-data (assq-ref (ev w "p1" "(saved-set! 'q 1) (stage-follow! 'z 'table 'q)") 'stage-ops)))
+(test-equal "stage-follow! with a shared access queues it" '((follow z2 table q shared))
+  (decode-data (assq-ref (ev w "p1" "(stage-follow! 'z2 'table 'q #:access 'shared)") 'stage-ops)))
+(test-assert "stage-follow! of an unknown saved name errors" (failed-with? w "p1" "(stage-follow! 'z 'table 'missing)" "saved name"))
+(test-equal "stage-unfollow! queues (unfollow id)" '((unfollow z))
+  (decode-data (assq-ref (ev w "p1" "(stage-unfollow! 'z)") 'stage-ops)))
+
+;; Sandbox additions: numbers, lexical set!, random, clock, lists, and the unbound report.
+(let ((ws (make-workspace #:isolated? #t)))
+  (define (v code) (val ws "s1" code))
+  (define (f code needle) (failed-with? ws "s1" code needle))
+  (define (text code) (text-of (ev ws "s1" code)))
+  (test-equal "exact and inexact convert" '(5/2 0.25 1/2 3)
+    (list (v "(exact 2.5)") (v "(inexact 1/4)") (v "(inexact->exact 0.5)") (v "(exact (round 2.6))")))
+  (test-equal "set! assigns let, named let, do and internal define bindings" '(2 (2 1 0) 2)
+    (list (v "(let ((x 1)) (set! x (+ x 1)) x)")
+          (v "(do ((i 0 (+ i 1)) (acc '())) ((= i 3) acc) (set! acc (cons i acc)))")
+          (v "(let () (define n 0) (define (bump!) (set! n (+ n 1))) (bump!) (bump!) n)")))
+  (ev ws "s1" "(define c (let ((n 0)) (lambda () (set! n (+ n 1)) n)))")
+  (test-equal "a closure counter keeps its state across evaluations" '(1 2) (list (v "(c)") (v "(c)")))
+  (ev ws "s1" "(define y 1)")
+  (test-assert "set! of a toplevel definition is refused" (f "(set! y 2)" "only local"))
+  (test-assert "set! of an imported built-in is refused" (f "(set! + -)" "only local"))
+  (test-assert "set! of a Weft API name is refused" (and (f "(set! effect-propose! 1)" "only local")
+                                                        (f "(set! stage-publish! 0)" "only local")))
+  (test-equal "refused mutations leave the bindings working" '(3 #t #t)
+    (list (v "(+ 1 2)") (v "(procedure? effect-list)") (v "(procedure? stage-publish!)")))
+  (test-assert "set! of car in one participant does not reach another"
+    (and (failed-with? ws "s1" "(set! car 1)" "only local") (eqv? 1 (val ws "s2" "(car '(1))"))))
+  (test-equal "random returns an exact integer in range and a real in [0,1)" '(#t #t)
+    (list (v "(let ((n (random 10))) (and (exact-integer? n) (<= 0 n 9)))")
+          (v "(let ((x (random 1.0))) (and (real? x) (<= 0 x) (< x 1)))")))
+  (test-assert "equal seeds give equal sequences"
+    (v "(equal? (let ((s (seed->random-state 7))) (list (random 100 s) (random 100 s))) (let ((s (seed->random-state 7))) (list (random 100 s) (random 100 s))))"))
+  (test-assert "invalid random arguments are refused"
+    (every (lambda (code) (f code "random"))
+           '("(random 0)" "(random -1)" "(random (expt 10 100))" "(random 10 'not-a-state)")))
+  (test-assert "the global random state stays out of reach"
+    (and (f "*random-state*" "Unbound variable") (f "random-state-from-platform" "Unbound variable")))
+  (test-equal "current-time is epoch seconds near the host clock" #t
+    (< (abs (- (v "(current-time)") (current-time))) 5))
+  (test-assert "current-time-ms agrees with current-time" (v "(>= (current-time-ms) (- (* 1000 (current-time)) 1))"))
+  (test-assert "local time stays unavailable" (and (f "(localtime 0)" "Unbound variable") (f "(mktime (gmtime 0))" "Unbound variable")))
+  (test-equal "pure srfi-1 and vector procedures are bound" '(6 2 (1 2) #(2 3) 3 1)
+    (list (v "(fold + 0 '(1 2 3))") (v "(find even? '(1 2 3))") (v "(delete-duplicates '(1 1 2))")
+          (v "(vector-map 1+ #(1 2))") (v "(let-values (((a b) (values 1 2))) (+ a b))")
+          (v "(list-index even? '(1 2))")))
+  (test-assert "the added srfi-1 set never includes the destructive variants"
+    (every (lambda (name) (f (format #f "(~a (list 1))" name) "Unbound variable"))
+           '(take! delete-duplicates! remove! partition!)))
+  (let ((reply (ev ws "s1" "(list foo bar (baz 1))")))
+    (test-assert "the report keeps the stock first line and lists every unbound name"
+      (and (eq? 'error (assq-ref reply 'status))
+           (string-contains (text-of reply) "Unbound variable: foo")
+           (string-contains (text-of reply) "Unbound in this form (3)")
+           (string-contains (text-of reply) "bar") (string-contains (text-of reply) "baz"))))
+  (test-assert "a name defined by the same source is not reported"
+    (let ((reply (text "(begin (define a 1) (+ a b))")))
+      (and (string-contains reply "Unbound in this form (1): b") (not (string-contains reply "a,")))))
+  (test-assert "an unbound name in an unevaluated lambda body does not fail" (ok? ws "s1" "(lambda () (if #f nope))"))
+  (test-assert "earlier forms of the source are scanned too"
+    (let ((reply (text "(if #f nope) (zzz)"))) (string-contains reply "Unbound in this form (2): nope, zzz")))
+  (test-assert "multi-form source reports every missing name"
+    (let ((reply (text "(define ok 1)\n(+ ok missing1 missing2)")))
+      (and (string-contains reply "missing1") (string-contains reply "missing2") (string-contains reply "(2)"))))
+  (test-assert "a near miss is suggested"
+    (and (string-contains (text "(foldd + 0 '(1))") "did you mean fold")
+         (string-contains (text "(exactt 1)") "exact")))
+  (test-assert "a denied name explains itself" (string-contains (text "(call/cc f)") "catch/throw"))
+  (test-assert "a long report is capped"
+    (let ((reply (text (string-append "(list " (string-join (map (lambda (i) (format #f "s~a" i)) (iota 200)) " ") ")"))))
+      (and (string-contains reply "(200)") (string-contains reply "+168 more"))))
+  (test-assert "a deeply nested form still reports within its limits"
+    (string-contains (text (string-append (apply string-append (make-list 1500 "(+ 1 ")) "zz"
+                                          (apply string-append (make-list 1500 ")"))))
+                     "Unbound variable: zz"))
+  (test-assert "saved names cannot reuse the added built-ins"
+    (failed-with? ws "s1" "(saved-define! 'fold '(lambda (x) x))" "cannot reuse"))
+  (workspace-recover! ws '((fold . (quote 1)) (kept . (quote 2))))
+  (test-equal "recovery quarantines a name that is now a built-in" '("fold")
+    (map (lambda (entry) (assq-ref entry 'name)) (assq-ref (workspace-state ws) 'quarantined)))
+  (test-assert "describe and listing cope with a syntax binding in the base"
+    (and (ok? ws "s1" "(workspace-describe 'set!)") (ok? ws "s1" "(workspace-functions #:prefix \"ran\")")))
+  (workspace-close ws))
+
 (workspace-close w)
 (workspace-close w2)
 (system* "rm" "-rf" directory)
