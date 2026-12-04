@@ -805,6 +805,8 @@
   (when (workspace-path workspace)
     ((@ (weft database) database-close!) (workspace-path workspace))))
 
+(define last-tick-failure (make-weak-key-hash-table))
+
 (define (workspace-tick! workspace)
   "Dispatch pending orchestration on the evaluator thread."
   (catch #t
@@ -812,13 +814,22 @@
       (call-with-time-and-allocation-limits 2 67108864
         (lambda ()
           (advice-call (workspace-advice workspace) (handler-module workspace) 'workspace-tick
-                       (lambda () (orchestration-tick! (workspace-orchestration workspace))) '()))))
-    (lambda args
-      (vector-set! (workspace-advice workspace) 0
-        (filter (lambda (entry) (not (eq? (cadr entry) 'workspace-tick)))
-                (vector-ref (workspace-advice workspace) 0)))
-      (let ((post (module-ref (workspace-module workspace) 'owner-post! #f)))
-        (when post (post "Tick advice disabled after failure; inspect and repair its command." #:from 'weft)))))
+                       (lambda () (orchestration-tick! (workspace-orchestration workspace))) '())
+          (hashq-remove! last-tick-failure workspace))))
+    (lambda (key . args)
+      (let* ((entries (vector-ref (workspace-advice workspace) 0))
+             (kept (filter (lambda (entry) (not (eq? (cadr entry) 'workspace-tick))) entries))
+             (cause (with-output-to-string (lambda () (write (cons key args)))))
+             (advice? (< (length kept) (length entries)))
+             (text (if advice?
+                       (string-append "Tick advice disabled after failure; inspect and repair its command: " cause)
+                       (string-append "Workspace tick failed: " cause)))
+             (post (module-ref (workspace-module workspace) 'owner-post! #f)))
+        (vector-set! (workspace-advice workspace) 0 kept)
+        ;; Without advice to remove, the same fault recurs every tick; report it once until a tick succeeds.
+        (when (and post (or advice? (not (equal? text (hashq-ref last-tick-failure workspace)))))
+          (hashq-set! last-tick-failure workspace text)
+          (post text #:from 'weft)))))
   (checkpoint! workspace))
 
 (define (evaluate-source workspace code result-port)

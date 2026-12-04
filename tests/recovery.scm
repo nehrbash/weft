@@ -75,6 +75,12 @@
 (value "(define (bad-tick) (error \"broken\")) (advice-add! 'bad 'workspace-tick 'before 'bad-tick)")
 (workspace-tick! workspace)
 (test-equal "failed tick advice is removed" '() (value "(advice-list)"))
+(test-assert "advice failure notice names its cause"
+  (string-contains (value "(assq-ref (car (last-pair (owner-messages))) 'text)") "Tick advice disabled after failure; inspect and repair its command: (misc-error"))
+(let ((before (value "(length (owner-messages))")))
+  (value "(advice-add! 'bad 'workspace-tick 'before 'bad-tick)")
+  (workspace-tick! workspace)
+  (test-equal "each advice failure is reported" (+ before 1) (value "(length (owner-messages))")))
 (test-equal "evaluation survives tick failure" 42 (value "(double count)"))
 (workspace-close workspace)
 (let ((old (read-state path)))
