@@ -219,7 +219,15 @@
     (orchestration-restore! restored saved)
     (test-equal "ambiguous dispatch is never replayed" '() ((module-ref module 'delivery-list)))
     (test-assert "ambiguous dispatch is reported to owner"
-      (string-contains (assq-ref (car (last-pair ((module-ref module 'owner-messages)))) 'text) "outcome is unknown")))
+      (string-contains (assq-ref (car (last-pair ((module-ref module 'owner-messages)))) 'text) "outcome is unknown"))
+    ((@@ (weft orchestration) set-deliveries!) restored
+     (list (copy-tree '((target . "codex:stale") (subscriber . stale) (cursor . 1) (job . dispatching)))))
+    (test-assert "a live interrupted start does not stall the tick"
+      (begin (orchestration-tick! restored) #t))
+    (test-equal "a live interrupted start is dropped" '() ((module-ref module 'delivery-list)))
+    (test-assert "a live interrupted start is reported to owner"
+      (string-contains (assq-ref (car (last-pair ((module-ref module 'owner-messages)))) 'text)
+                       "interrupted while starting")))
   (settle-deliveries)
   (test-equal "push targets the watcher's thread" "codex:lead" (car (car pushes)))
   (test-assert "push prompt names the notice cursor"

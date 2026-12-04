@@ -195,8 +195,17 @@
     (filter
       (lambda (entry)
         (let ((job (assq-ref entry 'job)))
-          (if (not job)
-              #t
+          (cond
+            ((not job) #t)
+            ;; A start interrupted after the placeholder was recorded leaves no job to poll;
+            ;; polling it would throw on every tick and stall all orchestration.
+            ((not (exact-integer? job))
+             (owner-post! state
+               (format #f "Delivery to ~a was interrupted while starting; its outcome is unknown and it was not replayed."
+                       (assq-ref entry 'target))
+               #:from 'weft)
+             #f)
+            (else
               (let ((status (job-status (manager state) job)))
                 (if (or (assq-ref status 'exit-code) (assq-ref status 'signal))
                     (begin
@@ -207,7 +216,7 @@
                           #:from 'weft))
                       (job-forget (manager state) job)
                       #f)
-                    #t)))))
+                    #t))))))
       (deliveries state)))
   (for-each
     (lambda (entry)
@@ -226,7 +235,14 @@
               (set-pushed! state (acons target (list (current-time) #t)
                                         (alist-delete target (pushed state)))))
             (lambda (key . args)
-              (set-deliveries! state (delq entry (deliveries state)))
+              ;; The checkpoint may have replaced the list with copies, so match by identity fields.
+              (set-deliveries! state
+                (remove (lambda (other)
+                          (or (eq? other entry)
+                              (and (equal? (assq-ref other 'target) target)
+                                   (eq? (assq-ref other 'subscriber) (assq-ref entry 'subscriber))
+                                   (equal? (assq-ref other 'cursor) (assq-ref entry 'cursor)))))
+                        (deliveries state)))
               (owner-post! state
                 (bounded (format #f "Delivery to ~a failed to start: ~s ~s" target key args) 4096)
                 #:from 'weft))))))
