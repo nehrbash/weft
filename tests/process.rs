@@ -12,6 +12,8 @@ fn running(pid: u32) -> bool {
             Some('Z' | 'X' | 'x')
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // ESRCH: the process exited while its stat file was being read.
+        Err(error) if error.raw_os_error() == Some(3) => false,
         Err(error) => panic!("cannot inspect owned process: {error}"),
     }
 }
