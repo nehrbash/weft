@@ -542,6 +542,43 @@
       (kill-buffer old)
       (kill-buffer new))))
 
+(ert-deftest weft-agent-reconnect-follows-failed-handshake ()
+  (with-temp-buffer
+    (let* ((client `((:weft-local-directory . "/") (:process . :process)
+                     (:context-buffer . ,(current-buffer))))
+           scheduled)
+      (setq-local agent-shell--state `((:client . ,client)))
+      (cl-letf (((symbol-function 'weft-agent--schedule-reconnect)
+                 (lambda () (setq scheduled (current-buffer)))))
+        (weft-agent--client-ended
+         (lambda (&rest _) (setf (map-elt agent-shell--state :client) nil))
+         :client client)
+        (should (eq scheduled (current-buffer)))
+        (setq scheduled nil)
+        (weft-agent--client-ended #'ignore :client client)
+        (should-not scheduled)))))
+
+(ert-deftest weft-agent-reconnect-replaces-failed-replacement-without-client ()
+  (let ((old (generate-new-buffer " *weft-old*"))
+        (new (generate-new-buffer " *weft-failed*"))
+        restarted)
+    (unwind-protect
+        (cl-letf (((symbol-function 'shell-maker-busy) (lambda () nil))
+                  ((symbol-function 'acp-shutdown)
+                   (lambda (&rest _) (error "acp-shutdown: :client is required")))
+                  ((symbol-function 'weft-agent-start)
+                   (lambda (&rest _) (setq restarted t) (error "Broker unavailable"))))
+          (with-current-buffer new
+            (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                        agent-shell--state '((:client))))
+          (with-current-buffer old
+            (setq-local weft-agent--target "codex" weft-agent--session "saved"
+                        weft-agent--replacement new agent-shell--state nil)
+            (should-error (weft-agent-reconnect))
+            (should restarted)))
+      (kill-buffer old)
+      (kill-buffer new))))
+
 (ert-deftest weft-agent-automatic-reconnect-defers-and-stops ()
   (with-temp-buffer
     (setq-local weft-agent--session "saved")

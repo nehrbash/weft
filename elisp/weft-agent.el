@@ -78,14 +78,17 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
                         (weft-agent--schedule-reconnect))))))))
            (current-buffer)))))
 
-(defun weft-agent--client-ended (&rest arguments)
+(defun weft-agent--client-ended (original &rest arguments)
   (let* ((client (plist-get arguments :client))
-         (buffer (map-elt client :context-buffer)))
-    (when (and (map-elt client :weft-local-directory) (buffer-live-p buffer)
-               (map-elt client :process))
-      (with-current-buffer buffer
-        (when (eq client (map-elt agent-shell--state :client))
-          (weft-agent--schedule-reconnect))))))
+         (buffer (map-elt client :context-buffer))
+         ;; Sampled first: a failed handshake's handler clears the shell's client.
+         (current (and (map-elt client :weft-local-directory) (buffer-live-p buffer)
+                       (map-elt client :process)
+                       (eq client (map-elt (buffer-local-value 'agent-shell--state buffer)
+                                           :client)))))
+    (prog1 (apply original arguments)
+      (when (and current (buffer-live-p buffer))
+        (with-current-buffer buffer (weft-agent--schedule-reconnect))))))
 
 (defun weft-agent--environment (overrides)
   (let (seen result)
@@ -198,7 +201,7 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 (with-eval-after-load 'acp
   (advice-add 'acp--start-client :around #'weft-agent--start-local-client)
   (advice-add 'acp-send-request :around #'weft-agent--send-request)
-  (advice-add 'acp--fail-pending-requests :after #'weft-agent--client-ended))
+  (advice-add 'acp--fail-pending-requests :around #'weft-agent--client-ended))
 
 (defun weft-agent--send-request (send &rest arguments)
   "Add a reconnect action to authoritative hosted-connection failures."
@@ -560,8 +563,9 @@ Unavailable sessions remain in the saved list for a later retry."
         (with-current-buffer replacement
           (when (timerp weft-agent--retry-timer) (cancel-timer weft-agent--retry-timer))
           (setq weft-agent--retry-timer nil)
-          (let ((weft-agent--stopping t))
-            (acp-shutdown :client (map-elt agent-shell--state :client))))
+          (when-let* ((client (map-elt agent-shell--state :client)))
+            (let ((weft-agent--stopping t))
+              (acp-shutdown :client client))))
         (setq weft-agent--replacement nil)
         (weft-agent-reconnect)))))
    ((and weft-agent--resume weft-agent--restore-error
