@@ -74,6 +74,7 @@
                       ((symbol-function 'pop-to-buffer) #'ignore))
               (weft-agent-reconnect)))
           (should (equal opened '("codex" "owner/saved" "/tmp/" "codex" t)))
+          (should-not (buffer-local-value 'term-panel-group new))
           (should (buffer-live-p old))
           (should-not inserted)
           (with-current-buffer new
@@ -575,7 +576,8 @@
             (setq-local weft-agent--target "codex" weft-agent--session "saved"
                         weft-agent--replacement new agent-shell--state nil)
             (should-error (weft-agent-reconnect))
-            (should restarted)))
+            (should restarted)
+            (should-not (buffer-live-p new))))
       (kill-buffer old)
       (kill-buffer new))))
 

@@ -563,9 +563,11 @@ Unavailable sessions remain in the saved list for a later retry."
         (with-current-buffer replacement
           (when (timerp weft-agent--retry-timer) (cancel-timer weft-agent--retry-timer))
           (setq weft-agent--retry-timer nil)
-          (when-let* ((client (map-elt agent-shell--state :client)))
-            (let ((weft-agent--stopping t))
-              (acp-shutdown :client client))))
+          (let ((weft-agent--stopping t)
+                (kill-buffer-query-functions nil))
+            (when-let* ((client (map-elt agent-shell--state :client)))
+              (acp-shutdown :client client))
+            (kill-buffer replacement)))
         (setq weft-agent--replacement nil)
         (weft-agent-reconnect)))))
    ((and weft-agent--resume weft-agent--restore-error
@@ -581,6 +583,8 @@ Unavailable sessions remain in the saved list for a later retry."
                                      weft-agent--directory weft-agent--agent t))
            subscription)
       (with-current-buffer buffer
+        ;; Stays out of the panel until it takes over the original tab.
+        (setq-local term-panel-group nil)
         (setq weft-agent--origin old-buffer)
         (setq weft-agent--retry-count
               (buffer-local-value 'weft-agent--retry-count old-buffer)))
