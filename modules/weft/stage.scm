@@ -737,6 +737,17 @@
   (or (owner? actor) (equal? (assq-ref zone 'participant) (actor-id actor))
       (eq? 'shared (assq-ref zone 'access))))
 
+(define (zone-orphaned? stage zone)
+  "True when the participant that authored ZONE is retired or unknown."
+  (let ((p (participant-ref stage (assq-ref zone 'participant))))
+    (or (not p) (and (assq-ref p 'retired) #t))))
+
+(define (verified-actor? stage actor)
+  (or (owner? actor)
+      (let ((p (participant-ref stage (actor-id actor)))) (and p (verified? p)))))
+
+(define (zone-holder zone) (or (assq-ref zone 'participant) "nobody"))
+
 ;; In-memory form of stage_inputs: per zone, `inputs` (port . value) and `providers` (port . route id).
 (define (clear-inputs stage gone?)
   "STAGE without the inputs whose (zone port route) satisfy GONE?; each affected zone gets a new revision."
@@ -887,9 +898,33 @@ A re-delivery a route rejects falls back to clearing the selection, so a publish
       (fail 'forbidden "zone ~a belongs to ~a and is not shared" id (or (assq-ref old 'participant) "nobody")))
     (commit-publish stage actor old id 'table (table-patch old upserts deletes) (assq-ref old 'access))))
 
+(define (op-adopt stage actor id to)
+  "Move an orphaned ZONE to the verified caller; the owner may reassign any zone to participant TO."
+  (let* ((id (reference id)) (zone (require-zone stage id))
+         (target (if (owner? actor)
+                     (let ((t (if to (reference to) owner-id)))
+                       (let ((p (participant-ref stage t)))
+                         (unless (and p (not (assq-ref p 'retired)))
+                           (fail 'unknown-participant "no active participant named ~a" t)))
+                       t)
+                     (begin
+                       (unless (verified-actor? stage actor)
+                         (fail 'unverified "adopting a zone needs a verified participant"))
+                       (when (and to (not (equal? (reference to) (actor-id actor))))
+                         (fail 'forbidden "only the owner may assign a zone to another participant"))
+                       (unless (or (zone-orphaned? stage zone) (equal? (zone-holder zone) (actor-id actor)))
+                         (fail 'forbidden "zone ~a is held by live participant ~a" id (zone-holder zone)))
+                       (actor-id actor)))))
+    (values (bump (stage-with stage 'zones
+                    (replace-zone stage (set-field (set-field zone 'participant target)
+                                                   'revision (+ 1 (assq-ref zone 'revision))))))
+            target)))
+
 (define (op-remove stage actor id)
   (let* ((id (reference id)) (zone (require-zone stage id)))
-    (unless (can-write-zone? actor zone) (fail 'forbidden "zone ~a belongs to ~a" id (assq-ref zone 'participant)))
+    (unless (or (can-write-zone? actor zone)
+                (and (zone-orphaned? stage zone) (verified-actor? stage actor)))
+      (fail 'forbidden "zone ~a belongs to ~a" id (zone-holder zone)))
     (let* ((touches? (lambda (r) (or (equal? id (car (assq-ref r 'from))) (equal? id (car (assq-ref r 'to))))))
            (dropped (map (lambda (r) (assq-ref r 'id)) (filter touches? (stage-routes stage)))))
       (values (bump (clear-route-inputs
@@ -1248,6 +1283,8 @@ Nothing changes unless every delivery succeeds."
       (('publish id kind data) (op-publish stage actor id kind data #f))
       (('publish id kind data access) (op-publish stage actor id kind data access))
       (('remove id) (op-remove stage actor id))
+      (('adopt id) (op-adopt stage actor id #f))
+      (('adopt id to) (op-adopt stage actor id to))
       (('patch-rows id upserts deletes) (op-patch-rows stage actor id upserts deletes))
       (('layout epoch entries) (op-layout (drive stage actor epoch) actor epoch entries))
       (('connect epoch id fz fp tz tp) (op-connect (drive stage actor epoch) actor epoch id fz fp tz tp))
@@ -1324,6 +1361,7 @@ Nothing changes unless every delivery succeeds."
                              ("revision" . ,(assq-ref z 'revision))
                              ("participant" . ,(assq-ref z 'participant))
                              ("access" . ,(symbol->string (assq-ref z 'access)))
+                             ("orphaned" . ,(zone-orphaned? stage z))
                              ("inputs" . ,(assq-ref z 'inputs)) ("outputs" . ,(assq-ref z 'outputs))
                              ("render" . ,(legacy-render stage (assq-ref z 'id)))
                              ("renders" . ,(render-reports stage (assq-ref z 'id)))))

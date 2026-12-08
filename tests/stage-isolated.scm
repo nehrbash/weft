@@ -28,6 +28,11 @@
          '(("participant" . "claude:def") ("sessionId" . "s2") ("provider" . "claude")
            ("credentialId" . "cid2") ("owner" . "me")))
         (else (error "Invalid participant credential"))))
+(setenv "WEFT_JOB_MIN_INTERVAL" "0.2")
+(setenv "WEFT_JOB_MAX_SECONDS" "1")
+(define (wait-until pred seconds)
+  (let loop ((left (* 10 seconds)))
+    (cond ((pred) #t) ((<= left 0) #f) (else (usleep 100000) (loop (- left 1))))))
 (define (start!)
   (force-output)
   (set! child (primitive-fork))
@@ -464,19 +469,144 @@
         (stop!) (start!)
         (anonymous "(saved-set! 'wx '((name t) (a 7)))")
         (test-equal "bindings survive a restart" '(#("a" 7)) (rows))
-        (stage 'leave "claude:abc")
-        (let ((reply (anonymous "(saved-set! 'wx '((name t) (a 8)))")))
+        (let ((others-follows (lambda () (vector->list (call-with-input-string (assq-ref (as-other "(stage-follows)") 'value) read)))))
+          (test-assert "an anonymous caller cannot adopt"
+            (let ((reply (anonymous "(stage-adopt! 'wxz)")))
+              (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "refused (unverified)"))))
+          (stage 'leave "claude:abc")
+          (let ((reply (anonymous "(saved-set! 'wx '((name t) (a 8)))")))
+            (test-assert "a retired binder's follow is kept silently and reported orphaned"
+              (and (eq? 'ok (assq-ref reply 'status)) (equal? "" (out reply))
+                   (= 1 (length (others-follows)))
+                   (eq? #t (assoc-ref (car (others-follows)) "orphaned"))
+                   (equal? '(#("a" 7)) (rows))
+                   (eq? #t (assoc-ref (zone-of (snapshot) "wxz") "orphaned")))))
+          (test-assert "another credentialed participant adopts the orphaned zone and its follow"
+            (let ((reply (as-other "(stage-adopt! 'wxz)")))
+              (and (eq? 'ok (assq-ref reply 'status))
+                   (equal? "claude:def" (assoc-ref (wxz) "participant"))
+                   (equal? "claude:def" (assoc-ref (car (others-follows)) "participant"))
+                   (not (assoc-ref (car (others-follows)) "orphaned")))))
+          (anonymous "(saved-set! 'wx '((name t) (a 10)))")
+          (test-equal "the adopted follow republishes under the adopter" '((#("a" 10)) "claude:def")
+            (list (rows) (assoc-ref (wxz) "participant")))
+          (stop!) (start!)
+          (test-equal "the adopted binding survives a restart" "claude:def"
+            (assoc-ref (car (others-follows)) "participant"))
           (stage 'readmit "claude:abc")
-          (test-assert "a retired binder's follow reports once and is dropped"
-            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "follow wxz forbidden")
-                 (null? (follows)))))
-        (test-equal "the dropped binding no longer errors" 'ok
-          (assq-ref (anonymous "(saved-set! 'wx '((name t) (a 9)))") 'status))
+          (evaluate "(begin (saved-set! 'wl '((name t) (a 1))) (stage-follow! 'wxl 'table 'wl))")
+          (test-assert "a live owner keeps exclusive control of its zone and follow"
+            (every (lambda (code)
+                     (let ((reply (as-other code)))
+                       (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "claude:abc"))))
+                   '("(stage-adopt! 'wxl)" "(stage-unfollow! 'wxl)" "(stage-remove! 'wxl)")))
+          (stage 'leave "claude:abc")
+          (let ((reply (as-other "(stage-remove! 'wxl)")))
+            (test-assert "removing an orphaned zone drops its follow once"
+              (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "the zone was removed")
+                   (not (zone-of (snapshot) "wxl")))))
+          (test-equal "the dropped binding no longer errors" 'ok
+            (assq-ref (anonymous "(saved-set! 'wl '((name t) (a 2)))") 'status))
+          (stage 'readmit "claude:abc"))
+        (let ((reply (evaluate "(begin (saved-set! 'bs 'oops) (stage-follow! 'wxs 'table 'bs))")))
+          (test-assert "a non-table saved value names the saved value and the failure"
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "saved bs")
+                 (string-contains (out reply) "invalid-data"))))
+        (let ((reply (evaluate "(begin (saved-define! 'wxproc '(lambda () 1)) (stage-follow! 'wxp 'table 'wxproc))")))
+          (test-assert "a saved procedure cannot be followed"
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "not plain data"))))
         (evaluate "(begin (saved-set! 'bad '((name t) (a 1))) (stage-follow! 'wxb 'table 'bad))")
         (let ((reply (anonymous "(saved-set! 'bad 42)")))
           (test-assert "data invalid for the kind reports and keeps the zone"
             (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "follow wxb invalid-data")
                  (equal? '(#("a" 1)) (vector->list (assoc-ref (assoc-ref (zone-of (snapshot) "wxb") "data") "rows")))))))
+      ;; Periodic jobs run on the host with no session attached.
+      (let* ((jobs (lambda (call) (vector->list (call-with-input-string (assq-ref (call "(stage-jobs)") 'value) read))))
+             (job (lambda (name call) (find (lambda (j) (equal? name (assoc-ref j "name"))) (jobs call))))
+             (zone-y (lambda () (zone-of (snapshot) "wxy")))
+             (first-row (lambda () (vector-ref (assoc-ref (assoc-ref (zone-y) "data") "rows") 0)))
+             (effect-count (lambda () (length (assq-ref (call-with-input-string (assq-ref (owner 'inspect) 'value) read) 'effects)))))
+        (test-equal "registering a periodic job" 'ok
+          (assq-ref (evaluate "(begin (saved-set! 'wxd '((name t) (a 0))) (saved-define! 'tick '(lambda () (saved-set! 'wxd (list '(name t) (list 'a (current-time)))))) (stage-follow! 'wxy 'table 'wxd) (stage-every! 'wxjob 1 'tick))") 'status))
+        (test-equal "the job is listed with its registrant and interval" '("claude:abc" 1 "tick")
+          (let ((j (job "wxjob" evaluate)))
+            (list (assoc-ref j "participant") (assoc-ref j "every") (assoc-ref j "saved"))))
+        (let ((revision (assoc-ref (zone-y) "revision")) (row (first-row)))
+          (usleep 3500000)
+          (test-assert "the job refreshes the followed zone with no session evaluating"
+            (and (>= (assoc-ref (zone-y) "revision") (+ revision 2)) (not (equal? row (first-row)))
+                 (equal? "claude:abc" (assoc-ref (zone-y) "participant")))))
+        (stop!) (start!)
+        (test-assert "jobs persist in the snapshot and restart with a fresh run count"
+          (and (string-contains (assq-ref (owner 'inspect) 'value) "wxjob")
+               (eqv? 0 (assoc-ref (job "wxjob" evaluate) "runs"))))
+        (test-assert "a restarted job fires again after about one interval"
+          (wait-until (lambda () (>= (assoc-ref (job "wxjob" evaluate) "runs") 1)) 5))
+        (test-assert "an anonymous caller cannot register a job"
+          (let ((reply (anonymous "(stage-every! 'wxj2 1 'tick)")))
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "refused (unverified)"))))
+        (test-assert "zero and fractional intervals are refused"
+          (every (lambda (n) (eq? 'error (assq-ref (evaluate (format #f "(stage-every! 'wxj2 ~a 'tick)" n)) 'status)))
+                 '(0 0.5)))
+        (test-assert "an unknown saved name is refused with the fix"
+          (let ((reply (evaluate "(stage-every! 'wxj2 1 'nope)")))
+            (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "saved-define!"))))
+        (test-assert "a ninth job is refused with the reason"
+          (and (eq? 'ok (assq-ref (evaluate "(begin (stage-every! 'j2 3600 'tick) (stage-every! 'j3 3600 'tick) (stage-every! 'j4 3600 'tick) (stage-every! 'j5 3600 'tick) (stage-every! 'j6 3600 'tick) (stage-every! 'j7 3600 'tick) (stage-every! 'j8 3600 'tick))") 'status))
+               (let ((reply (evaluate "(stage-every! 'j9 3600 'tick)")))
+                 (and (eq? 'error (assq-ref reply 'status)) (string-contains (out reply) "at most 8")))))
+        (test-assert "another participant cannot take a job name or cancel the job"
+          (and (string-contains (out (as-other "(stage-every! 'wxjob 5 'tick)")) "claude:abc")
+               (string-contains (out (as-other "(stage-every-cancel! 'wxjob)")) "claude:abc")
+               (job "wxjob" evaluate)))
+        (test-assert "the owner cancels another participant's job on the console"
+          (and (eq? 'ok (assq-ref (owner 'job-cancel 'j2) 'status)) (not (job "j2" evaluate))
+               (every (lambda (n) (eq? 'ok (assq-ref (owner 'job-cancel (string->symbol (format #f "j~a" n))) 'status)))
+                      '(3 4 5 6 7 8))))
+        (test-assert "the registrant cancels and the zone stops refreshing"
+          (and (eq? 'ok (assq-ref (evaluate "(stage-every-cancel! 'wxjob)") 'status))
+               (let ((revision (assoc-ref (zone-y) "revision")))
+                 (usleep 2500000)
+                 (and (= revision (assoc-ref (zone-y) "revision")) (null? (jobs evaluate))))))
+        (evaluate "(saved-define! 'boom '(lambda () (error \"kaboom\")))")
+        (evaluate "(stage-every! 'wxbad 1 'boom)")
+        (test-assert "a failing job records its error, then is suspended after five failures"
+          (and (wait-until (lambda () (let ((j (job "wxbad" evaluate))) (and j (assoc-ref j "suspended")))) 15)
+               (let ((j (job "wxbad" evaluate)))
+                 (and (string-contains (assoc-ref j "last-error") "kaboom") (eqv? 5 (assoc-ref j "runs"))))))
+        (usleep 2200000)
+        (test-assert "a suspended job stops running and the daemon still answers"
+          (and (eqv? 5 (assoc-ref (job "wxbad" evaluate) "runs"))
+               (eq? 'ok (assq-ref (evaluate "(+ 1 2)") 'status))))
+        (evaluate "(stage-every-cancel! 'wxbad)")
+        (evaluate "(saved-define! 'spin '(lambda () (let loop () (loop))))")
+        (evaluate "(stage-every! 'wxspin 1 'spin)")
+        (test-assert "a job that never returns is killed at its deadline and evaluations still work"
+          (and (wait-until (lambda () (let ((j (job "wxspin" evaluate))) (and j (assoc-ref j "last-error")))) 10)
+               (let ((start (current-time)))
+                 (and (eq? 'ok (assq-ref (evaluate "(+ 1 2)") 'status))
+                      (< (- (current-time) start) 5)))))
+        (evaluate "(stage-every-cancel! 'wxspin)")
+        (let ((before (effect-count)))
+          (evaluate "(saved-define! 'prop '(lambda () (effect-propose! 'notify \"hi\")))")
+          (evaluate "(stage-every! 'wxprop 1 'prop)")
+          (test-assert "a job cannot propose effects and records the refusal"
+            (and (wait-until (lambda () (let ((j (job "wxprop" evaluate))) (and j (assoc-ref j "last-error")))) 10)
+                 (string-contains (assoc-ref (job "wxprop" evaluate) "last-error") "not allowed from a periodic job")
+                 (= before (effect-count))))
+          (evaluate "(stage-every-cancel! 'wxprop)"))
+        (evaluate "(stage-every! 'wxret 1 'tick)")
+        (as-other "(stage-every! 'wxoth 1 'tick)")
+        (stage 'leave "claude:abc")
+        (test-assert "a retired registrant's job is suspended with a reason; other jobs are unaffected"
+          (and (wait-until (lambda () (let ((j (job "wxret" as-other))) (and j (assoc-ref j "suspended")))) 5)
+               (string-contains (assoc-ref (job "wxret" as-other) "last-error") "retired")
+               (wait-until (lambda () (>= (assoc-ref (job "wxoth" as-other) "runs") 1)) 5)
+               (not (assoc-ref (job "wxoth" as-other) "suspended"))))
+        (test-assert "a gone registrant's job can be cancelled by another participant"
+          (and (eq? 'ok (assq-ref (as-other "(stage-every-cancel! 'wxret)") 'status))
+               (eq? 'ok (assq-ref (as-other "(stage-every-cancel! 'wxoth)") 'status))))
+        (stage 'readmit "claude:abc"))
       ;; Selection follows the row key across a republish; json-string->scm yields members reversed, so row undoes that.
       (let* ((sel (lambda () (zone-of (snapshot) "sel")))
              (outputs (lambda () (assoc-ref (sel) "outputs")))

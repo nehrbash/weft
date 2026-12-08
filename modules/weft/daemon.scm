@@ -189,7 +189,7 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
 
 (define* (serve-workspace path #:key (initialize (lambda (module) #t)) state-file isolated?
                           external-persistence? evaluator agents console-path console-evaluator look
-                          trusted-actor? (finalize (lambda () #t)) (source-limit 131072))
+                          trusted-actor? (finalize (lambda () #t)) (source-limit 131072) tick)
   "Serve a live Guile workspace through the Rust transport."
   (let ((transport #f) (workspace #f) (stop-agents #f) (console #f) (console-thread #f)
         (agents (or agents
@@ -264,7 +264,9 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
                 (transport-write transport
                   `((id . ,(assoc-ref request "id"))
                     (response . ,(dispatch (assoc-ref request "request")))))))
-            (unless (procedure? workspace) (workspace-tick! workspace))
+            (if (procedure? workspace)
+                (when tick (catch #t tick (lambda _ #f)))
+                (workspace-tick! workspace))
             (loop)))
         (when failure (error "Agent transport stopped" failure)))
       (lambda ()

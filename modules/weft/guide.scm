@@ -79,6 +79,7 @@
      "Call a shared function with copied plain-data arguments. Weft write APIs for effects, stage, saved values, zones, messages and advice refuse during the call; the result must be one plain data value. Closures and mutable legacy values may still change in memory. Bare-binding mutations are ephemeral; saved expressions restore on restart.")
     (sleep "(sleep SECONDS)" "Refused: the shared evaluator is serialized. Wait outside evaluate so peers can write.")
     (stage-acquire! "(stage-acquire!)" "Request the driving lease when the stage is unlocked; read the epoch from (stage-control) next call.")
+    (stage-adopt! "(stage-adopt! ID)" "Take over zone ID when its author is retired; refused while the author is live. Needs a verified participant.")
     (stage-ask! "(stage-ask! ID QUESTION [OPTIONS])" "Open an owner decision; read it with (stage-decision ID).")
     (stage-cancel! "(stage-cancel! ID)" "Cancel your pending decision ID.")
     (stage-connect! "(stage-connect! EPOCH ROUTE FROM-ZONE FROM-PORT TO-ZONE TO-PORT)"
@@ -88,6 +89,10 @@
     (stage-disconnect! "(stage-disconnect! EPOCH ROUTE)" "Remove ROUTE; needs the driving lease at EPOCH.")
     (stage-emit! "(stage-emit! ZONE PORT VALUE [EXPECTED-REVISION])"
      "Emit VALUE on a zone output port as its writer, without the driving lease. Delivery is one hop and atomic; a stale EXPECTED-REVISION is refused.")
+    (stage-every! "(stage-every! JOB SECONDS SAVED-NAME)"
+     "Run saved procedure SAVED-NAME (a saved-define! lambda) every SECONDS on the host, as you, with no session needed: min 1s, 8 jobs, 5s per run, no effects, suspended after 5 consecutive failures. Isolated workspace only.")
+    (stage-every-cancel! "(stage-every-cancel! JOB)" "Stop periodic job JOB; only its registrant or the owner may.")
+    (stage-jobs "(stage-jobs)" "List periodic jobs: name, saved, every, participant, last-run, last-status, last-error, runs and suspended.")
     (stage-kinds "(stage-kinds)" "List zone kinds with schema, ports and support status.")
     (stage-layout! "(stage-layout! EPOCH ENTRIES)" "Arrange zones as ((id x y width height) ...); needs the driving lease at EPOCH.")
     (stage-look "(stage-look ID)" "Return zone ID with the owner's actual render report and errors.")
