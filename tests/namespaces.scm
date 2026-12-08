@@ -378,6 +378,15 @@
            (not (member "oops" (map (lambda (q) (assq-ref q 'name))
                                     (assq-ref (val b #f "(workspace-state)") 'quarantined))))))
   (workspace-close b))
+(let ((marker (string-append directory "/replaying")))
+  (call-with-output-file marker (lambda (port) (display "keep" port)))
+  (let* ((c (make-workspace #:isolated? #t #:state-file path #:recovery-marker marker))
+         (quarantined (assq-ref (val c #f "(workspace-state)") 'quarantined))
+         (keep (find (lambda (q) (equal? "keep" (assq-ref q 'name))) quarantined)))
+    (test-assert "an entry left in the replay marker is quarantined, not replayed"
+      (and keep (string-contains (assq-ref keep 'reason) "previous worker stopped")))
+    (test-assert "the replay marker is cleared after recovery" (not (file-exists? marker)))
+    (workspace-close c)))
 
 ;; Host-private replay into a fresh isolated worker.
 (let* ((wr (make-workspace #:isolated? #t))

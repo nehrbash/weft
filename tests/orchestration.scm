@@ -94,6 +94,14 @@
 (orchestration-tick! state)
 (test-assert "hook errors visible in owner inbox"
   (string-contains (assq-ref (car (reverse (call 'owner-messages))) 'text) "broken"))
+(call 'event-emit! 'failure "x")
+(orchestration-tick! state)
+(test-assert "a hook survives fewer failures than the limit" (assq 'broken (call 'event-hooks)))
+(call 'event-emit! 'failure "x")
+(orchestration-tick! state)
+(test-assert "a hook is removed after consecutive failures" (not (assq 'broken (call 'event-hooks))))
+(test-assert "the removal is reported to the owner"
+  (string-contains (assq-ref (car (reverse (call 'owner-messages))) 'text) "removed after 3 consecutive failures"))
 
 (define callbacks 0)
 (module-define! workspace 'count-hook (lambda (event) (set! callbacks (+ callbacks 1))))

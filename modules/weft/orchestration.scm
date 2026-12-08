@@ -3,19 +3,24 @@
   #:use-module (weft agents)
   #:use-module (weft acp-transport)
   #:use-module ((weft ownership) #:select (canonical-path))
-  #:use-module (ice-9 sandbox)
+  #:use-module (weft deadline)
   #:use-module (ice-9 copy-tree)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:export (make-orchestration install-orchestration-bindings!
             orchestration-tick! orchestration-close!
             orchestration-snapshot orchestration-restore!
-            delivery-argv delivery-interval ownership-request))
+            delivery-argv delivery-interval ownership-request ownership-seconds))
 
-(define ownership-request (make-parameter agent-request))
+(define ownership-seconds (make-parameter 15))
+(define ownership-request
+  (make-parameter (lambda (request) (agent-request request (agent-socket-path) #:seconds (ownership-seconds)))))
+
+;; Consecutive failures after which a hook is removed instead of costing up to a second on every event.
+(define hook-failure-limit 3)
 
 (define-record-type <orchestration>
-  (%make-orchestration manager module next agents turns events seen hooks messages
+  (%make-orchestration manager module next agents turns events seen hooks hook-failures messages
                        notifications notifier commands watches notices deliveries pushed claims ownership-cursor checkpoint closed?)
   orchestration?
   (manager manager)
@@ -26,6 +31,7 @@
   (events events set-events!)
   (seen seen set-seen!)
   (hooks hooks set-hooks!)
+  (hook-failures hook-failures set-hook-failures!)
   (messages messages set-messages!)
   (notifications notifications set-notifications!)
   (notifier notifier set-notifier!)
@@ -40,7 +46,7 @@
   (closed? closed? set-closed!))
 
 (define* (make-orchestration manager module #:key (checkpoint (lambda () #t)))
-  (%make-orchestration manager module 1 '() '() '() '() '() '() '() #f '() '() '() '() '() '() 0 checkpoint #f))
+  (%make-orchestration manager module 1 '() '() '() '() '() '() '() '() #f '() '() '() '() '() '() 0 checkpoint #f))
 
 (define (fresh-id! state)
   (let ((id (next-id state))) (set-next-id! state (+ id 1)) id))
@@ -382,7 +388,7 @@
   name)
 
 (define (invoke state command argument)
-  (call-with-time-limit
+  (call-with-deadline
     1
     (lambda ()
       (let ((procedure (module-ref (workspace-module state) command)))
@@ -390,6 +396,20 @@
         (let ((dispatch (module-ref (workspace-module state) 'command-invoke #f)))
           (if dispatch (dispatch command argument) (procedure argument)))))
     (lambda () (error "Command exceeded one second" command))))
+
+(define (hook-failed! state name key args)
+  (let ((count (+ 1 (or (assq-ref (hook-failures state) name) 0))))
+    (if (< count hook-failure-limit)
+        (begin
+          (set-hook-failures! state (acons name count (alist-delete name (hook-failures state))))
+          (owner-post! state (bounded (format #f "Hook ~a failed: ~s ~s" name key args) 4096) #:from 'weft))
+        (begin
+          (set-hook-failures! state (alist-delete name (hook-failures state)))
+          (set-hooks! state (alist-delete name (hooks state)))
+          (owner-post! state
+            (bounded (format #f "Hook ~a removed after ~a consecutive failures; last: ~s ~s"
+                             name count key args) 4096)
+            #:from 'weft)))))
 
 (define (dispatch-event! state event)
   (let ((pending (if (assq 'pending event)
@@ -402,11 +422,10 @@
           (catch #t
             (lambda ()
               (parameterize ((current-event-depth (assq-ref event 'depth)))
-                (invoke state (cddr hook) (copy-tree event))))
+                (invoke state (cddr hook) (copy-tree event)))
+              (set-hook-failures! state (alist-delete (car hook) (hook-failures state))))
             (lambda (key . args)
-              (owner-post! state
-                (bounded (format #f "Hook ~a failed: ~s ~s" (car hook) key args) 4096)
-                #:from 'weft)))))
+              (hook-failed! state (car hook) key args)))))
       (when (pair? (cdr pending))
         (set-events! state
           (append (events state)
@@ -462,8 +481,10 @@
   (when (any (lambda (watch) (equal? (cadr watch) '(topic resource-released))) (watches state))
     (catch #t
       (lambda ()
-        (let ((events (assoc-ref (claim-request state
-                                  `(("op" . "ownership-events") ("after" . ,(ownership-cursor state)))) "events")))
+        (let ((events (assoc-ref (parameterize ((ownership-seconds 2))
+                                   (claim-request state `(("op" . "ownership-events")
+                                                          ("after" . ,(ownership-cursor state)))))
+                                 "events")))
           (for-each
             (lambda (event)
               (event-emit! state 'resource-released

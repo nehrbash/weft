@@ -227,7 +227,10 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
         (set! workspace (or evaluator
                            (make-workspace #:initialize initialize #:state-file state-file
                                            #:isolated? isolated?
-                                           #:external-persistence? external-persistence?)))
+                                           #:external-persistence? external-persistence?
+                                           #:recovery-marker
+                                           (and isolated? external-persistence?
+                                                (string-append (dirname path) "/replaying")))))
         (when (and (or console-path (console-socket-path)) console-evaluator)
           (set! console (transport-listen (or console-path (console-socket-path))))
           (set! console-thread

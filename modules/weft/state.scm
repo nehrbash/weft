@@ -5,9 +5,8 @@
   #:use-module (json)
   #:use-module (rnrs bytevectors)
   #:use-module (rnrs io ports)
-  #:use-module (ice-9 sandbox)
   #:export (read-state write-state! state-database! state-write-sql data? copy-data encode-data decode-data
-            owner-string-limit))
+            owner-string-limit json-nesting-within?))
 
 (define data-string-limit 131072)
 ;; Owner render artifacts carry up to 700 KB of base64; sandbox and shared data keep the default.
@@ -27,6 +26,26 @@
           ((boolean? value) (vector "boolean" value))))
   (scm->json-string (encode value)))
 
+(define (json-nesting-within? text limit)
+  "True when the JSON TEXT never nests arrays and objects deeper than LIMIT, checked without parsing it."
+  (let ((end (string-length text)))
+    (let loop ((i 0) (depth 0) (in-string? #f) (escaped? #f))
+      (if (= i end)
+          #t
+          (let ((c (string-ref text i)))
+            (cond
+              (in-string?
+               (cond (escaped? (loop (+ i 1) depth #t #f))
+                     ((char=? c #\\) (loop (+ i 1) depth #t #t))
+                     ((char=? c #\") (loop (+ i 1) depth #f #f))
+                     (else (loop (+ i 1) depth #t #f))))
+              ((char=? c #\") (loop (+ i 1) depth #t #f))
+              ((memv c '(#\[ #\{)) (and (< depth limit) (loop (+ i 1) (+ depth 1) #f #f)))
+              ((memv c '(#\] #\})) (loop (+ i 1) (max 0 (- depth 1)) #f #f))
+              (else (loop (+ i 1) depth #f #f))))))))
+
+;; The length check and the nesting scan bound the parser's time and memory, so decoding needs no process
+;; timer or heap limit and is safe on any thread.
 (define* (decode-data text #:optional (limit 1048576) #:key (string-limit data-string-limit))
   "Decode bounded tagged JSON without invoking the Scheme reader."
   (unless (and (string? text) (<= (string-length text) limit))
@@ -47,11 +66,10 @@
       (#("string" (? string? string)) string)
       (#("boolean" (? boolean? boolean)) boolean)
       (_ (error "Invalid wire data"))))
-  (call-with-time-and-allocation-limits (max 1 (/ limit 1048576)) (* 32 limit)
-    (lambda ()
-      (let ((value (decode (json-string->scm text) 0)))
-        (unless (data? value #:string-limit string-limit) (error "Invalid decoded data"))
-        value))))
+  (unless (json-nesting-within? text 1024) (error "Wire data nesting exceeds limit"))
+  (let ((value (decode (json-string->scm text) 0)))
+    (unless (data? value #:string-limit string-limit) (error "Invalid decoded data"))
+    value))
 
 (define* (data? value #:key (string-limit data-string-limit))
   "Accept bounded, acyclic, readable data without procedures or ports."

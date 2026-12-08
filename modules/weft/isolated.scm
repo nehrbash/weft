@@ -10,7 +10,7 @@
   #:use-module (ice-9 match)
   #:use-module (ice-9 threads)
   #:use-module (ice-9 rdelim)
-  #:use-module (ice-9 sandbox)
+  #:use-module (weft deadline)
   #:use-module (json)
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
@@ -471,7 +471,7 @@
       (ensure-worker!)
       (catch #t
         (lambda ()
-          (call-with-time-limit (+ seconds 2)
+          (call-with-deadline (+ seconds 2)
             (lambda () (remote-evaluate worker-socket code #:seconds seconds #:trusted trusted))
             (lambda () (error "Isolated worker exceeded its deadline"))))
         (lambda args
@@ -493,9 +493,12 @@
                            (set! ledger (filter (lambda (row) (not (member (car row) retired))) ledger)))))
               reply))
           (thunk)))
+    ;; Control runs on the console thread as well as the main loop, so it bounds parsing by size and nesting
+    ;; instead of arming the process timer, which belongs to the evaluating thread.
     (define* (control text #:key (allowed #f) (async? #f))
-      (let* ((request (call-with-time-and-allocation-limits 1 16777216
-                        (lambda () (json-string->scm text))))
+      (unless (and (string? text) (<= (string-length text) 2097152) (json-nesting-within? text 64))
+        (error "Control request exceeds its size or nesting limit"))
+      (let* ((request (json-string->scm text))
              (provided (assoc-ref request "token")))
         (unless (and (string? provided) (equal? provided token)) (error "Owner authentication failed"))
         (let* ((operation (string->symbol (assoc-ref request "operation")))

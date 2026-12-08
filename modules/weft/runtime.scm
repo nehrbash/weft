@@ -11,6 +11,8 @@
   #:use-module (weft stage)
   #:use-module (weft guide)
   #:use-module (weft sandbox)
+  #:use-module (weft deadline)
+  #:use-module ((system vm vm) #:select (call-with-stack-overflow-handler))
   #:use-module (ice-9 exceptions)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
@@ -19,7 +21,7 @@
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns identity)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns identity recovery-marker)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -41,7 +43,8 @@
   (effect-view workspace-effect-view set-workspace-effect-view!)
   (guide workspace-guide set-workspace-guide!)
   (ns workspace-ns)
-  (identity workspace-identity set-workspace-identity!))
+  (identity workspace-identity set-workspace-identity!)
+  (recovery-marker workspace-recovery-marker))
 
 ;; Isolated workspaces split evaluation into a base module (Weft API and sandbox builtins),
 ;; a legacy namespace (saved data and code) and one module per verified participant.
@@ -168,8 +171,7 @@
   (unless (and (list? saved) (<= (length saved) 128) (every (lambda (entry) (and (pair? entry) (symbol? (car entry)))) saved))
     (error "Invalid recovery data"))
   (set-workspace-saved! workspace (copy-data saved))
-  (let ((deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
-    (for-each (lambda (entry) (recover-saved! workspace entry #:deadline deadline)) (workspace-saved workspace))))
+  (recover-all! workspace))
 
 ;; Host-computed description of the calling connection: bounded plain data, never the credential itself.
 (define identity-fields '(verified participant session credential-id provider reason))
@@ -281,21 +283,31 @@
 (define recovery-total-seconds 20)
 (define recovery-allocation-limit 67108864)
 
+;; The worker is a single-purpose process, so its heap counter measures the evaluation and an allocation
+;; limit is meaningful here; in a multi-threaded process it would count other threads' work.
+(define (call-with-worker-limits seconds bytes thunk)
+  (call-with-deadline seconds
+    (lambda ()
+      (call-with-allocation-limit bytes thunk
+        (lambda () (error "Allocation limit exceeded"))))
+    (lambda () (error "Time limit exceeded"))))
+
 ;; Each saved expression runs under the evaluation limits with its output discarded, and the whole replay
 ;; shares one deadline, so a looping or allocating entry is quarantined instead of wedging worker startup.
-(define* (recover-saved! workspace entry #:key (deadline #f))
+(define* (recover-saved! workspace entry #:key (deadline #f) (crashed #f))
   (let ((ns (workspace-ns workspace)) (name (car entry)))
     (cond
       ((not (symbol? name)) (quarantine! ns (format #f "~a" name) "not a symbol"))
       ((base-bound? ns name)
        (quarantine! ns name "the name is now part of the Weft API or Scheme built-ins"))
+      ((equal? crashed (symbol->string name))
+       (quarantine! ns name "the previous worker stopped while replaying this entry"))
       ((and deadline (>= (get-internal-real-time) deadline))
        (quarantine! ns name "the recovery time budget was exhausted before this entry ran"))
       (else
        (catch #t
          (lambda ()
-           (let ((value (call-with-time-and-allocation-limits
-                          recovery-entry-seconds recovery-allocation-limit
+           (let ((value (call-with-worker-limits recovery-entry-seconds recovery-allocation-limit
                           (lambda ()
                             (with-fluids (((ns-suspended-fluid ns) 1))
                               (parameterize ((current-output-port (%make-void-port "w"))
@@ -306,13 +318,28 @@
          (lambda (key . args)
            (quarantine! ns name (string-append "recovery failed: " (bounded-diagnostic key args)))))))))
 
+;; The marker names the entry being replayed. A worker killed mid-entry (by its address-space limit, say)
+;; leaves it behind, and the next start quarantines that entry instead of replaying it into another crash.
+(define (recover-all! workspace)
+  (let* ((marker (workspace-recovery-marker workspace))
+         (crashed (and marker (file-exists? marker)
+                       (call-with-input-file marker get-line)))
+         (deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
+    (for-each
+      (lambda (entry)
+        (when (and marker (symbol? (car entry)))
+          (call-with-output-file marker (lambda (port) (display (car entry) port))))
+        (recover-saved! workspace entry #:deadline deadline #:crashed (and (string? crashed) crashed)))
+      (workspace-saved workspace))
+    (when (and marker (file-exists? marker)) (delete-file marker))))
+
 ;; The exception is printed into a capped port under its own limits, so a hostile irritant cannot make the
 ;; diagnostic itself expensive.
 (define (bounded-diagnostic key args)
   (let-values (((port text truncated?) (bounded-output 240)))
     (catch #t
       (lambda ()
-        (call-with-time-and-allocation-limits 1 8388608
+        (call-with-worker-limits 1 8388608
           (lambda () (print-exception port #f key args))))
       (lambda _ #f))
     (force-output port)
@@ -773,7 +800,7 @@
             (error "effect-status: no retained proposal of yours with id" id))))))
 
 (define* (make-workspace #:key (initialize (lambda (module) #t)) state-file isolated?
-                          external-persistence?)
+                          external-persistence? recovery-marker)
   "Create a trusted, process-local Scheme workspace."
   (letrec* ((name (list 'workspace (gensym "session-")))
          (module (if isolated? (make-sandbox-module (append all-pure-and-impure-bindings sandbox-extra-bindings))
@@ -787,7 +814,7 @@
          (ns (and isolated? (make-namespaces module)))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f #f #f ns #f)))
+                                     external-persistence? stage #f '() #f #f #f ns #f recovery-marker)))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -833,8 +860,7 @@
             (set-workspace-zones! workspace (assq-ref snapshot 'zones))
             (vector-set! (workspace-advice workspace) 0 (or (assq-ref snapshot 'advice) '()))
             (if ns
-                (let ((deadline (+ (get-internal-real-time) (* recovery-total-seconds internal-time-units-per-second))))
-                  (for-each (lambda (entry) (recover-saved! workspace entry #:deadline deadline)) (workspace-saved workspace)))
+                (recover-all! workspace)
                 (for-each (lambda (entry) (module-define! module (car entry) (eval (cdr entry) module)))
                           (workspace-saved workspace)))
             (orchestration-restore! orchestration (assq-ref snapshot 'orchestration)))))
@@ -853,31 +879,49 @@
   (when (workspace-path workspace)
     ((@ (weft database) database-close!) (workspace-path workspace))))
 
-(define last-tick-failure (make-weak-key-hash-table))
+(define tick-advice-seconds 2)
+(define tick-log-interval (* 600 internal-time-units-per-second))
+(define tick-log-times (make-hash-table))
+
+;; A failure in Weft's own orchestration is a Weft defect, so it goes to the daemon log rather than the owner.
+;; The tick runs at least ten times a second; each distinct cause is logged at most once per interval.
+(define (log-tick-failure! cause)
+  (let ((now (get-internal-real-time))
+        (last (hash-ref tick-log-times cause)))
+    (unless (and last (< (- now last) tick-log-interval))
+      (when (>= (hash-count (const #t) tick-log-times) 64) (hash-clear! tick-log-times))
+      (hash-set! tick-log-times cause now)
+      (format (current-error-port) "Weft orchestration tick failed: ~a~%" cause))))
+
+(define (disable-tick-advice! workspace cause)
+  (vector-set! (workspace-advice workspace) 0
+    (filter (lambda (entry) (not (eq? (cadr entry) 'workspace-tick)))
+            (vector-ref (workspace-advice workspace) 0)))
+  (let ((post (module-ref (workspace-module workspace) 'owner-post! #f)))
+    (when post
+      (post (string-append "Tick advice disabled after failure; inspect and repair its command: " cause)
+            #:from 'weft))))
+
+(define (failure-text key args)
+  (with-output-to-string (lambda () (write (cons key args)))))
 
 (define (workspace-tick! workspace)
   "Dispatch pending orchestration on the evaluator thread."
-  (catch #t
-    (lambda ()
-      (call-with-time-and-allocation-limits 2 67108864
-        (lambda ()
-          (advice-call (workspace-advice workspace) (handler-module workspace) 'workspace-tick
-                       (lambda () (orchestration-tick! (workspace-orchestration workspace))) '())
-          (hashq-remove! last-tick-failure workspace))))
-    (lambda (key . args)
-      (let* ((entries (vector-ref (workspace-advice workspace) 0))
-             (kept (filter (lambda (entry) (not (eq? (cadr entry) 'workspace-tick))) entries))
-             (cause (with-output-to-string (lambda () (write (cons key args)))))
-             (advice? (< (length kept) (length entries)))
-             (text (if advice?
-                       (string-append "Tick advice disabled after failure; inspect and repair its command: " cause)
-                       (string-append "Workspace tick failed: " cause)))
-             (post (module-ref (workspace-module workspace) 'owner-post! #f)))
-        (vector-set! (workspace-advice workspace) 0 kept)
-        ;; Without advice to remove, the same fault recurs every tick; report it once until a tick succeeds.
-        (when (and post (or advice? (not (equal? text (hashq-ref last-tick-failure workspace)))))
-          (hashq-set! last-tick-failure workspace text)
-          (post text #:from 'weft)))))
+  (let* ((internal #f)
+         (orchestrate (lambda ()
+                        (catch #t
+                          (lambda () (orchestration-tick! (workspace-orchestration workspace)))
+                          (lambda (key . args) (set! internal (failure-text key args)) #f)))))
+    (if (any (lambda (entry) (eq? (cadr entry) 'workspace-tick)) (vector-ref (workspace-advice workspace) 0))
+        (catch #t
+          (lambda ()
+            (call-with-deadline tick-advice-seconds
+              (lambda ()
+                (advice-call (workspace-advice workspace) (handler-module workspace) 'workspace-tick orchestrate '()))
+              (lambda () (error "Tick advice exceeded its time limit" tick-advice-seconds))))
+          (lambda (key . args) (disable-tick-advice! workspace (failure-text key args))))
+        (orchestrate))
+    (when internal (log-tick-failure! internal)))
   (checkpoint! workspace))
 
 (define (evaluate-source workspace code result-port)
@@ -910,21 +954,32 @@
             'ok)))
       #:unwind? #t)))
 
+(define trusted-stack-words 134217728)
+
+;; Only the isolated worker gets an allocation limit (see call-with-worker-limits). The trusted daemon keeps
+;; the recursion-depth cap that call-with-allocation-limit used to provide, without the heap counter.
+(define (call-with-evaluation-limits workspace thunk)
+  (if (workspace-isolated? workspace)
+      (call-with-allocation-limit 67108864 thunk (lambda () 'allocation-limit))
+      (let ((tag (make-prompt-tag)))
+        (call-with-prompt tag
+          (lambda ()
+            (call-with-stack-overflow-handler trusted-stack-words thunk (lambda () (abort-to-prompt tag))))
+          (lambda (k) 'stack-limit)))))
+
 (define (evaluate-with-ports workspace code seconds output result-port)
-  (call-with-time-limit
+  (call-with-deadline
    seconds
    (lambda ()
      (parameterize ((current-output-port output)
                     (current-error-port output)
                     (current-warning-port output)
                     (current-input-port (open-input-string "")))
-       (call-with-allocation-limit
-         (if (workspace-isolated? workspace) 67108864 1073741824)
+       (call-with-evaluation-limits workspace
          (lambda ()
            (advice-call (workspace-advice workspace) (handler-module workspace)
                         'workspace-evaluate
-                        (lambda (code) (evaluate-source workspace code result-port)) (list code)))
-         (lambda () 'allocation-limit))))
+                        (lambda (code) (evaluate-source workspace code result-port)) (list code))))))
    (lambda () 'timeout)))
 
 (define* (workspace-evaluate workspace code #:key (seconds 30) (limit 16000) (source-limit 131072) actor trusted)

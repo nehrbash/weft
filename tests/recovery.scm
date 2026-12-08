@@ -98,6 +98,10 @@
   (decode-data (encode-data '(hello #:key #\x #t 2/3 #(1 "a")))))
 (test-error "wire decoder refuses reader allocation syntax" #t
   (decode-data "#1@0:100000000()"))
+(test-error "wire decoder refuses deep nesting before parsing" #t
+  (decode-data (string-append (make-string 5000 #\[) (make-string 5000 #\]))))
+(test-assert "brackets inside strings do not count as nesting"
+  (json-nesting-within? (string-append "[\"" (make-string 5000 #\[) "\"]") 2))
 (system* "rm" "-rf" directory)
 (test-end "recovery")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))

@@ -1,4 +1,6 @@
 (use-modules (weft runtime)
+             (weft deadline)
+             (ice-9 threads)
              (srfi srfi-64))
 
 (test-begin "runtime")
@@ -68,6 +70,53 @@
 (evaluate "(event-off! 'fixture) (event-emit! 'fixture #f)")
 (workspace-tick! workspace)
 (test-equal "removed hook stops dispatch" 2 (value "seen"))
+
+(test-equal "an inner deadline leaves the outer one armed" 'outer
+  (call-with-deadline 0.3
+    (lambda ()
+      (call-with-deadline 5 (lambda () 'done) (lambda () 'inner))
+      (let loop () (loop)))
+    (lambda () 'outer)))
+(test-equal "the outermost expired deadline wins" 'outer
+  (call-with-deadline 0.2
+    (lambda () (call-with-deadline 10 (lambda () (let loop () (loop))) (lambda () 'inner)))
+    (lambda () 'outer)))
+(test-equal "another thread cannot arm the process timer" 'refused
+  (join-thread
+    (call-with-new-thread
+      (lambda ()
+        (catch #t
+          (lambda () (call-with-deadline 1 (lambda () 'armed) (lambda () 'timeout)))
+          (lambda _ 'refused))))))
+
+(define (weft-messages)
+  (value "(length (filter (lambda (m) (eq? 'weft (assq-ref m 'from))) (owner-messages)))"))
+(evaluate "(define (slow-notify message) (usleep 50000)) (owner-notify! 'slow-notify)")
+(test-equal "allocation by other threads never fails a tick" (weft-messages)
+  (let* ((stop? #f)
+         (churn (call-with-new-thread
+                  (lambda () (let loop () (unless stop? (make-vector 200000 0) (loop)))))))
+    (do ((n 0 (+ n 1))) ((= n 20))
+      (evaluate "(owner-post! \"reply\" #:from 'fixture)")
+      (workspace-tick! workspace))
+    (set! stop? #t)
+    (join-thread churn)
+    (weft-messages)))
+(evaluate "(owner-notify! #f)")
+
+(define orchestration (resolve-module '(weft orchestration)))
+(define original-tick (module-ref orchestration 'orchestration-tick!))
+(evaluate "(define (pass-through next) (next)) (advice-add! 'wrap 'workspace-tick 'around 'pass-through)")
+(module-set! orchestration 'orchestration-tick! (lambda (state) (error "orchestration fixture")))
+(workspace-tick! workspace)
+(module-set! orchestration 'orchestration-tick! original-tick)
+(test-equal "an orchestration failure does not disable tick advice" '(wrap)
+  (value "(map car (advice-list))"))
+(evaluate "(define (spin next) (let loop () (loop))) (advice-add! 'wrap 'workspace-tick 'around 'spin)")
+(workspace-tick! workspace)
+(test-equal "looping tick advice is disabled by its time limit" '() (value "(advice-list)"))
+(test-assert "the disabled advice notice names the time limit"
+  (string-contains (value "(assq-ref (car (last-pair (owner-messages))) 'text)") "exceeded its time limit"))
 (define other (make-workspace))
 (test-equal "legacy constructor creates isolated workspace" 'error
             (assq-ref (workspace-evaluate other "saved") 'status))

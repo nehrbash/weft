@@ -1,7 +1,7 @@
 (define-module (weft sessions)
   #:use-module (json)
   #:use-module (ice-9 rdelim)
-  #:use-module (ice-9 sandbox)
+  #:use-module (weft deadline)
   #:use-module (rnrs io ports)
   #:use-module (web socket client)
   #:use-module (web socket utils)
@@ -30,7 +30,7 @@
     (dynamic-wind
       (lambda () #t)
       (lambda ()
-        (call-with-time-limit 20
+        (call-with-deadline 20
           (lambda ()
             (connect port AF_UNIX
               (string-append (or (getenv "CODEX_HOME") (string-append (getenv "HOME") "/.codex"))

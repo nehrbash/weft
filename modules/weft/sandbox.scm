@@ -3,6 +3,7 @@
   #:use-module (language tree-il)
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 sandbox)
+  #:use-module (weft deadline)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:export (sandbox-extra-bindings install-sandbox-extras! unbound-report))
@@ -179,8 +180,12 @@ would hit, found by static expansion, with spelling suggestions."
          (let* ((candidates (catch #t (lambda () (visible-names module)) (lambda _ '())))
                 (names (catch #t
                          (lambda ()
-                           (call-with-time-and-allocation-limits 1 8388608
-                             (lambda () (scan-names (append forms (read-rest port)) module))))
+                           (call-with-deadline 1
+                             (lambda ()
+                               (call-with-allocation-limit 8388608
+                                 (lambda () (scan-names (append forms (read-rest port)) module))
+                                 (lambda () '())))
+                             (lambda () '())))
                          (lambda _ '())))
                 (names (if (memq name names) names (cons name names)))
                 (shown (take-up-to max-reported names))
