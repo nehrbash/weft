@@ -216,9 +216,12 @@
 (define repo (string-append root "/repo"))
 (mkdir repo)
 (define (git-in . args)
-  (unless (zero? (apply system* "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@t" args))
+  (unless (zero? (apply system* "git" "-C" repo args))
     (error "git failed" args)))
 (git-in "init" "-q")
+;; record-commit! writes a notes commit, which needs an identity the build sandbox lacks.
+(git-in "config" "user.name" "t")
+(git-in "config" "user.email" "t@t")
 (put (string-append repo "/a") "a\n")
 (git-in "add" "a")
 (git-in "commit" "-q" "-m" "first")
