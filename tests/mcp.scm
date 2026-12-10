@@ -212,6 +212,20 @@
 (test-equal "unexpected argument is a tool error" #t
   (assoc-ref (tool-call-reply '((who . "hi") (extra . 1))) "isError"))
 (evaluate "(tool-remove! 'greet)")
+(evaluate "(tool-define! 'tally \"Join item titles.\" (lambda (items) (string-join (map (lambda (item) (string-append (assoc-ref item \"title\") (or (assoc-ref item \"note\") \"\"))) (vector->list items)) \",\")) #:properties '((items (type . \"array\") (items (type . \"object\") (properties (title (type . \"string\")) (note (type . \"string\"))) (required . #(\"title\"))))) #:required '(items))")
+(define (tally-reply items)
+  (assoc-ref (request "tools/call" `((name . "tally") (arguments (items . ,items)))) "result"))
+(test-equal "array of objects passes as a vector of alists" "a,b!"
+  (assoc-ref (vector-ref (assoc-ref (tally-reply #(((title . "a")) ((title . "b") (note . "!")))) "content") 0) "text"))
+(test-equal "nested object missing a required field is a tool error" #t
+  (assoc-ref (tally-reply #(((note . "!")))) "isError"))
+(test-equal "nested object with an unknown field is a tool error" #t
+  (assoc-ref (tally-reply #(((title . "a") (extra . 1)))) "isError"))
+(test-equal "array item of the wrong type is a tool error" #t
+  (assoc-ref (tally-reply #("a")) "isError"))
+(test-equal "array without items schema is refused at definition" 'error
+  (assq-ref (evaluate "(tool-define! 'bad \"x\" (lambda (xs) xs) #:properties '((xs (type . \"array\"))))") 'status))
+(evaluate "(tool-remove! 'tally)")
 (test-equal "non-object arguments rejected" -32602
             (assoc-ref (assoc-ref (request "tools/call"
                                            '((name . "evaluate") (arguments . 7)))
