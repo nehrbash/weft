@@ -12,6 +12,7 @@
   #:use-module (weft guide)
   #:use-module (weft sandbox)
   #:use-module (weft deadline)
+  #:use-module (weft emacs)
   #:use-module ((system vm vm) #:select (call-with-stack-overflow-handler))
   #:use-module (ice-9 exceptions)
   #:use-module (srfi srfi-1)
@@ -408,11 +409,20 @@
           (sessions . "(session-list #:status 'active #:fields '(id cwd request)) returns sessions and warnings. Optional #:provider selects claude, codex or process. (session-ref ID #:fields '(status request reply association)) returns session and warnings. (session-changes [CURSOR] #:fields '(id status request)) returns changed, removed, cursor and warnings; reuse the same options, omit an expired cursor for a fresh baseline. Cursors retain 32 snapshots per workspace and expire on restart. Metadata-only fields skip transcripts; transcript reads are incremental and bounded. Status is native metadata, excerpts are not task summaries; association is turn, sequence, pending, unpaired or unknown. Failed providers never imply removals. These trusted read-only functions never start turns. Fields tty and pid locate a session's terminal; delivery says how Weft reaches it; hosted sessions use weft-session-send even without a native control socket. A Codex terminal started with `codex resume ID` reports thread; other process identities are unresolved and may overlap native threads. agent-list separately lists Weft registrations.")
           (agents . "agent-list discovers registered names. Use session-list for native sessions outside Weft. agent-register! takes a name, codex/claude provider and optional cwd. agent-send! starts or queues a FUTURE turn, not an in-turn message: use message-post! for routine peer communication. A queued prompt can become stale; check the latest inbox before acting. turn-list and turn-status inspect completion; turn-cancel! cancels.")
           (watch . "(watch! 'me '(session \"codex:ID\")) subscribes to a peer; targets are (session ID), (provider codex|claude), (agent NAME) and (topic SYM). Stop-hook completions, agent turns and event-emit! add notices read with (notice-inbox 'me CURSOR). To be woken, run `weft wait me CURSOR` as a background shell command outside evaluate; it exits with JSON when a notice arrives. `weft wait --workspace me CURSOR` waits on the isolated message-inbox. Codex cannot wait in the background: add #:deliver \"codex:THREAD-ID\" to watch! and each notice queues a prompt on that thread (at most one per minute; a pushed session's reply is not pushed onward). unwatch!, watch-list and delivery-list inspect and manage subscriptions.")
+          (emacs . "(emacs-eval ELISP #:timeout 5 #:purpose \"why\") is the one serialized path into Emacs; quote literals with elisp-string. (emacs-status) reports reachability, the last error and unsaved buffers; changes emit (topic emacs-reachable|emacs-unreachable). Shells use `weft emacs-eval FORM`, never emacsclient.")
           (claims . "Before editing shared files, claim them so others' edits are refused: (claim! \"codex:THREAD-ID\" '(\"/abs/dir\")) — holders must resolve to an active broker-hosted session; normal Emacs agents register automatically. Native sessions outside the broker are discovery-only. When handing work to a hosted peer, claim its paths for it. (claim-check SESSION PATH) returns the other holder or #f; claim-release! and claim-list manage claims. Claims end atomically with their owning broker turn unless #:sticky #t. Legacy claims without verified ownership remain visible as quarantine. Releases emit (topic resource-released): watch! it and run `weft wait` to be woken. Harness PreToolUse hooks (`weft claim-hook`) enforce claims; shell writes bypass them.")
           (events . "event-on! registers a named topic/command hook; event-emit! queues payloads; event-hooks and event-off! inspect and remove hooks. Commands resolve when invoked.")
           (owner . "owner-post! adds an attributed inbox message; owner-messages reads it. owner-notify! configures a delivery callback. Callback success does not prove visible delivery.")
           (commands . "command-register!, command-list, command-remove! and command-invoke expose live commands. orchestration-state summarizes queues. Save the procedure expression explicitly for restart recovery.")
           (recovery . "WEFT_STATE_FILE selects a private embedded Turso database. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed. Queued wake-ups survive restart; interrupted sends are reported as uncertain.")))))
+
+(define (install-emacs-bindings! module)
+  (for-each (lambda (name procedure) (module-define! module name procedure))
+            '(elisp-string emacs-eval emacs-status)
+            (list elisp-string emacs-eval emacs-status))
+  (emacs-on-transition!
+    (lambda (reachable?)
+      ((module-ref module 'event-emit!) (if reachable? 'emacs-reachable 'emacs-unreachable) '()))))
 
 (define (install-bindings! workspace)
   (let* ((module (workspace-module workspace))
@@ -871,7 +881,8 @@
           (install-effect-bindings! workspace))
         (begin
           (install-session-bindings! module)
-          (install-orchestration-bindings! orchestration)))
+          (install-orchestration-bindings! orchestration)
+          (install-emacs-bindings! module)))
     (let ((guide (make-guide module)))
       (module-define! module 'workspace-functions
         (lambda* (#:key prefix after limit) (copy-data (guide-functions guide #:prefix prefix #:after after #:limit limit))))

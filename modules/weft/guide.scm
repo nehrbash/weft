@@ -40,6 +40,9 @@
      "Propose notify, write-file, run or session-send for owner review. A proposal is not permission and never runs by itself; it needs a verified participant credential, and (whoami) says whether yours is verified and why not.")
     (effect-status "(effect-status ID)"
      "Return your retained proposal ID: state, times and a receipt preview of up to 1024 characters.")
+    (elisp-string "(elisp-string TEXT)" "Return TEXT as an Elisp string literal.")
+    (emacs-eval "(emacs-eval FORM #:key timeout purpose)" "Evaluate Elisp FORM in the user's Emacs through the serialized queue.")
+    (emacs-status "(emacs-status)" "Report Emacs reachability, calls, the last error and unsaved file buffers.")
     (event-emit! "(event-emit! TOPIC PAYLOAD #:key source key)" "Queue PAYLOAD on TOPIC for registered hooks.")
     (event-hooks "(event-hooks)" "List event hooks.")
     (event-off! "(event-off! NAME)" "Remove event hook NAME.")

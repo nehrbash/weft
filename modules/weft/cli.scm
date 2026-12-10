@@ -282,6 +282,23 @@
                    (else (sleep 1) (loop)))))))
       (_ (error "Usage: weft wait [--workspace] NAME [CURSOR [SECONDS]]")))))
 
+(define (emacs-eval-command form timeout)
+  "Evaluate FORM in Emacs through the daemon's queue; print a string result raw, else its printed form."
+  (let* ((seconds (or (and timeout (string->number timeout))
+                      (if timeout (error "weft emacs-eval: --timeout needs seconds" timeout) 5)))
+         (reply (remote-evaluate (default-socket-path)
+                                 (object->string `(emacs-eval ,form #:timeout ,seconds #:purpose "weft emacs-eval"))
+                                 #:seconds (min 50 (+ seconds 5)))))
+    (if (eq? 'ok (assq-ref reply 'status))
+        (let ((value (call-with-input-string (assq-ref reply 'value) read)))
+          (display (if (string? value) value (object->string value)))
+          (newline)
+          0)
+        (begin
+          (display (assq-ref reply 'value) (current-error-port))
+          (newline (current-error-port))
+          1))))
+
 (define (default-socket-path)
   "Return this user's local workspace socket path."
   (string-append (if (getenv "XDG_RUNTIME_DIR")
@@ -376,9 +393,9 @@
                                             (equal? target (assoc-ref row "sessionId")))) rows)))
        (if (and (not hosted) (string-prefix? "codex:" target))
            (begin (display (scm->json-string (call-with-codex (lambda (rpc) (codex-send rpc (substring target 6) prompt))))) 0)
-           (status:exit-val (system* "emacsclient" "--eval"
-                             (format #f "(weft-session-send ~s ~s)"
-                                     (if hosted (assoc-ref hosted "sessionId") target) prompt))))))
+           (emacs-eval-command (format #f "(weft-session-send ~s ~s)"
+                                       (if hosted (assoc-ref hosted "sessionId") target) prompt)
+                               #f))))
     (("codex-list")
      (display (scm->json-string (call-with-codex codex-list))) (newline) 0)
     (("owner" "archive" id) (owner 'archive (list (string->number id))))
@@ -396,8 +413,10 @@
      (unless (member decision '("approve" "reject")) (error "Expected approve or reject"))
      (owner 'decide (list (string->number id) (call-with-input-string expected read)
                          (string->symbol decision))))
+    (("emacs-eval" "--timeout" seconds form) (emacs-eval-command form seconds))
+    (("emacs-eval" form) (emacs-eval-command form #f))
     (("eval" code) (evaluate (default-socket-path) code))
     (("eval" path code) (evaluate path code))
-    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
+    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | emacs-eval [--timeout SECONDS] FORM | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
                 (current-error-port))
        2)))

@@ -15,6 +15,7 @@ check: build
 	guile --no-auto-compile -L modules tests/sessions.scm
 	guile --no-auto-compile -L modules tests/discovery.scm
 	guile --no-auto-compile -L modules tests/jobs.scm
+	guile --no-auto-compile -L modules tests/emacs.scm
 	guile --no-auto-compile -L modules tests/agents.scm
 	guile --no-auto-compile -L modules tests/acp.scm
 	guile --no-auto-compile -L modules tests/acp-attach.scm

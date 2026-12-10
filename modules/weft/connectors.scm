@@ -41,6 +41,6 @@
        ((session prompt)
         (if (string-prefix? "codex:" session)
             (run (list "weft" "codex-send" (substring session 6) prompt) #f)
-            (run (list "emacsclient" "--eval"
+            (run (list "weft" "emacs-eval"
                        (format #f "(weft-session-send ~s ~s)" session prompt)) #f)))))
     (else (error "Unknown connector" type))))
