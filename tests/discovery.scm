@@ -213,6 +213,10 @@
      (string-append "codex" (string #\nul) "app-server" (string #\nul)))
 (test-equal "app server is not an extra agent" '() (assq-ref (inspect #:provider 'process) 'sessions))
 (define workspace (make-workspace))
+(test-equal "the trusted workspace imports srfi-1" "(2 4)"
+  (assq-ref (workspace-evaluate workspace "(filter-map (lambda (n) (and (even? n) n)) '(1 2 3 4))") 'value))
+(test-assert "a trusted unbound name gets spelling suggestions"
+  (string-contains (assq-ref (workspace-evaluate workspace "(sesion-list)") 'value) "did you mean session-list"))
 (test-equal "trusted workspace installs all API procedures" "(#t #t #t)"
   (assq-ref (workspace-evaluate workspace "(map procedure? (list session-list session-ref session-changes))") 'value))
 (test-equal "workspace binding accepts positional cursor before keywords" 'ok

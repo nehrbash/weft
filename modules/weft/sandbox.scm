@@ -124,8 +124,8 @@
 
 (define (take-up-to n list) (if (> (length list) n) (take list n) list))
 
-(define (describe-name name candidates)
-  (let ((hint (assq name denied-hints)))
+(define (describe-name name candidates isolated?)
+  (let ((hint (and isolated? (assq name denied-hints))))
     (cond (hint (format #f "~a (~a)" name (cdr hint)))
           (else (let ((near (suggestions name candidates)))
                   (if (null? near)
@@ -168,7 +168,7 @@
     (and (list? args) (= 4 (length args)) (pair? (caddr args)) (symbol? (car (caddr args)))
          (car (caddr args)))))
 
-(define (unbound-report exception forms port module)
+(define* (unbound-report exception forms port module #:key (isolated? #t))
   "Text for an unbound-variable EXCEPTION raised while evaluating the last of FORMS, or #f for any other exception.
 The first line keeps the stock message; the second lists every unbound name the rest of the source
 would hit, found by static expansion, with spelling suggestions."
@@ -192,5 +192,5 @@ would hit, found by static expansion, with spelling suggestions."
                 (more (- (length names) (length shown))))
            (format #f "Unbound variable: ~a\nUnbound in this form (~a): ~a~a"
                    name (length names)
-                   (string-join (map (lambda (n) (describe-name n candidates)) shown) ", ")
+                   (string-join (map (lambda (n) (describe-name n candidates isolated?)) shown) ", ")
                    (if (> more 0) (format #f " +~a more" more) ""))))))
