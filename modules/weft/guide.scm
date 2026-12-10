@@ -26,6 +26,8 @@
     (command-list "(command-list)" "List registered commands.")
     (command-register! "(command-register! NAME PROCEDURE)"
      "Register PROCEDURE as command NAME. Save its definition explicitly for restart recovery.")
+    (commit-owner "(commit-owner REPO REV)"
+     "Return the Claude or Codex session that made commit REV in REPO, its status, name and cwd. `weft git-hook post-commit` records the session in refs/notes/agents.")
     (advice-dormant "(advice-dormant)"
      "List stored advice whose handler no longer resolves, each with the reason; remove one with advice-remove!.")
     (abort-to-prompt "(abort-to-prompt TAG . VALUES)"

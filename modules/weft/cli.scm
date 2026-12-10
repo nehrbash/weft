@@ -8,6 +8,7 @@
   #:use-module (weft conversation)
   #:use-module (weft sessions)
   #:use-module (weft acp-transport)
+  #:use-module (weft attribution)
   #:use-module (ice-9 rdelim)
   #:use-module (ice-9 binary-ports)
   #:use-module (rnrs bytevectors)
@@ -228,6 +229,59 @@
         (let ((conflicts (claim-conflicts (string-append provider ":" id) paths)))
           (if (pair? conflicts) (report-conflicts conflicts) 0)))))
 
+(define (git-hook event)
+  "Git hook for EVENT: pre-commit refuses paths another session claimed; post-commit records
+the committing session. A commit made outside any agent session is left alone."
+  (let ((session (agent-session)))
+    (match (and session event)
+      (#f 0)
+      ("pre-commit"
+       (match (staged-paths ".")
+         (() 0)
+         (paths (match (claim-conflicts session paths)
+                  (#f (display "weft git-hook: Weft unavailable; claims not checked\n" (current-error-port)) 0)
+                  (() 0)
+                  (conflicts (report-conflicts conflicts))))))
+      ("post-commit" (record-commit! "." "HEAD" session) 0)
+      (_ (error "Unknown git hook event" event)))))
+
+(define (live-session session)
+  "Return SESSION's status and name from the daemon, 'gone when it no longer exists, or #f
+when the daemon cannot answer."
+  (catch #t
+    (lambda ()
+      (let ((reply (remote-evaluate (default-socket-path)
+                     (object->string `(session-ref ,session #:fields '(status name))) #:seconds 10)))
+        (and (eq? 'ok (assq-ref reply 'status))
+             (or (assq-ref (call-with-input-string (assq-ref reply 'value) read) 'session) 'gone))))
+    (lambda _ #f)))
+
+(define (commit-owner-command repo revs)
+  "Print COMMIT, SESSION, STATUS and NAME tab-separated for each of REVS in REPO; - marks none."
+  (define (clean text) (string-map (lambda (c) (if (memv c '(#\tab #\newline)) #\space c)) text))
+  (for-each
+    (lambda (rev)
+      (let* ((commit (or (commit-id repo rev) (error "No such commit" repo rev)))
+             (session (commit-session repo commit))
+             (live (and session (live-session session))))
+        (format #t "~a\t~a\t~a\t~a~%" commit (or session "-")
+                (match live
+                  (#f (if session "unknown" "-"))
+                  ('gone "gone")
+                  (row (or (assq-ref row 'status) "unknown")))
+                (match live
+                  ((? pair? row) (clean (or (assq-ref row 'name) "-")))
+                  (_ "-")))))
+    revs)
+  0)
+
+(define (claim-check-command session paths)
+  "Report PATHS another session holds against SESSION; exit 2 when any is held."
+  (let ((conflicts (claim-conflicts session (map canonicalize-or-self paths))))
+    (cond ((not conflicts) (display "Weft unavailable; claims not checked\n" (current-error-port)) 0)
+          ((pair? conflicts) (report-conflicts conflicts))
+          (else 0))))
+
 (define (canonicalize-or-self path)
   (if (string-prefix? "/" path) path (string-append (getcwd) "/" path)))
 
@@ -363,11 +417,19 @@
        (lambda (key . args)
          (format (current-error-port) "weft claim-hook: ~a ~s; claims not checked~%" key args)
          0)))
-    (("claim-check" session . paths)
-     (let ((conflicts (claim-conflicts session (map canonicalize-or-self paths))))
-       (cond ((not conflicts) (display "Weft unavailable; claims not checked\n" (current-error-port)) 0)
-             ((pair? conflicts) (report-conflicts conflicts))
-             (else 0))))
+    (("git-hook" event)
+     ;; Only a claim conflict may stop a commit; a broken hook must not.
+     (catch #t (lambda () (git-hook event))
+       (lambda (key . args)
+         (format (current-error-port) "weft git-hook ~a: ~a ~s~%" event key args)
+         0)))
+    (("commit-owner" repo rev . revs) (commit-owner-command repo (cons rev revs)))
+    (("claim-check" "--self" . paths)
+     ;; A command run outside any agent session holds no claims and is never refused.
+     (match (agent-session)
+       (#f 0)
+       (session (claim-check-command session paths))))
+    (("claim-check" session . paths) (claim-check-command session paths))
     (("claim" holder . paths)
      (evaluate (default-socket-path) (object->string `(claim! ,holder ',(map canonicalize-or-self paths)))))
     (("release" holder . paths)
@@ -417,6 +479,6 @@
     (("emacs-eval" form) (emacs-eval-command form #f))
     (("eval" code) (evaluate (default-socket-path) code))
     (("eval" path code) (evaluate path code))
-    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | emacs-eval [--timeout SECONDS] FORM | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION PATH... | claim-hook PROVIDER | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
+    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | emacs-eval [--timeout SECONDS] FORM | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION|--self PATH... | claim-hook PROVIDER | git-hook pre-commit/post-commit | commit-owner REPO REV... | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
                 (current-error-port))
        2)))

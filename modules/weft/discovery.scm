@@ -2,6 +2,7 @@
   #:use-module (weft sessions)
   #:use-module (weft acp-transport)
   #:use-module (weft transcripts)
+  #:use-module (weft attribution)
   #:use-module (json)
   #:use-module (ice-9 ftw)
   #:use-module (ice-9 match)
@@ -9,7 +10,7 @@
   #:use-module (rnrs io ports)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
-  #:export (make-session-inspector session-list session-ref session-changes
+  #:export (make-session-inspector session-list session-ref session-changes commit-owner
             install-session-bindings!))
 
 (define-record-type <session>
@@ -324,9 +325,21 @@
                   (min 32 (+ 1 (length (inspector-snapshots inspector))))))
           `((cursor . ,token) (changed . ,changed) (removed . ,removed) (warnings . ,warnings)))))))
 
+(define* (commit-owner repo rev #:key (inspector (force %default-inspector)))
+  "Return the session recorded for commit REV in REPO with its current status, and diagnostics."
+  (let* ((commit (or (commit-id repo rev) (error "No such commit" repo rev)))
+         (session (commit-session repo commit))
+         (found (and session (session-ref session #:fields '(status name cwd) #:inspector inspector)))
+         (row (and found (assq-ref found 'session))))
+    `((commit . ,commit) (session . ,session)
+      (status . ,(cond (row (assq-ref row 'status)) (session 'gone) (else #f)))
+      (name . ,(and row (assq-ref row 'name))) (cwd . ,(and row (assq-ref row 'cwd)))
+      (warnings . ,(if found (assq-ref found 'warnings) '())))))
+
 (define (install-session-bindings! module)
   (let ((inspector (make-session-inspector)))
     (for-each (lambda (binding)
       (module-define! module (car binding)
         (lambda args (apply (cdr binding) (append args (list #:inspector inspector))))))
-      `((session-list . ,session-list) (session-ref . ,session-ref) (session-changes . ,session-changes)))))
+      `((session-list . ,session-list) (session-ref . ,session-ref) (session-changes . ,session-changes)
+        (commit-owner . ,commit-owner)))))

@@ -516,6 +516,32 @@ Edit/Write/MultiEdit/NotebookEdit and `weft claim-hook codex` as a Codex
 choose its identity, and exits 2 naming the holder when another session holds
 the path. It fails open when Weft is down. Shell writes bypass these hooks.
 
+Commits are covered by Git's own hooks instead. Register them in the global Git
+configuration, where they run alongside each repository's hooks:
+
+```ini
+[hook "agent-claims"]
+	event = pre-commit
+	command = weft git-hook pre-commit
+[hook "agent-attribution"]
+	event = post-commit
+	command = weft git-hook post-commit
+[notes]
+	rewriteRef = refs/notes/agents
+```
+
+The committing session comes from `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`,
+which the harnesses set for their shell commands; a commit made by hand has
+neither and is never refused or attributed. `pre-commit` refuses staged paths,
+both sides of a rename included, that another session holds. `post-commit`
+records the session as a note in `refs/notes/agents`, which `git push` leaves
+local and `notes.rewriteRef` carries through amends and rebases. `weft
+commit-owner REPO REV...` prints each commit's session, status and name, and
+`(commit-owner REPO REV)` returns the same in the trusted workspace, so an
+unpushed commit can be traced to the session that has to publish it.
+`weft claim-check --self PATH...` checks paths for whichever session runs the
+command, for tools that write files outside the harness hooks.
+
 ## Existing sessions and completion messages
 
 `session-send` accepts an existing Emacs ACP buffer name or `codex:THREAD-ID`.

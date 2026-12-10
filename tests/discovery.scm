@@ -1,4 +1,4 @@
-(use-modules (weft discovery) (weft transcripts) (weft runtime) (json)
+(use-modules (weft discovery) (weft transcripts) (weft runtime) (weft attribution) (json)
              (srfi srfi-1) (srfi srfi-64))
 (test-begin "discovery")
 (define runner (test-runner-current))
@@ -212,13 +212,48 @@
 (put (string-append proc "/43/cmdline")
      (string-append "codex" (string #\nul) "app-server" (string #\nul)))
 (test-equal "app server is not an extra agent" '() (assq-ref (inspect #:provider 'process) 'sessions))
+;; Commit attribution reads git notes written by `weft git-hook post-commit`.
+(define repo (string-append root "/repo"))
+(mkdir repo)
+(define (git-in . args)
+  (unless (zero? (apply system* "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@t" args))
+    (error "git failed" args)))
+(git-in "init" "-q")
+(put (string-append repo "/a") "a\n")
+(git-in "add" "a")
+(git-in "commit" "-q" "-m" "first")
+(test-equal "Claude's session variable names the session" "claude:abc"
+  (agent-session (lambda (name) (and (equal? name "CLAUDE_CODE_SESSION_ID") "abc"))))
+(test-equal "Codex's thread variable names the session" "codex:t1"
+  (agent-session (lambda (name) (and (equal? name "CODEX_THREAD_ID") "t1"))))
+(test-equal "no agent variables mean a commit by hand" #f (agent-session (lambda (name) #f)))
+(test-equal "an unattributed commit has no session" #f (commit-session repo "HEAD"))
+(record-commit! repo "HEAD" "claude:fixture")
+(test-equal "a recorded note names the session" "claude:fixture" (commit-session repo "HEAD"))
+(test-assert "a malformed session is refused"
+  (catch #t (lambda () (record-commit! repo "HEAD" "claude:a b") #f) (lambda _ #t)))
+(define owner (commit-owner repo "HEAD" #:inspector inspector))
+(test-equal "commit-owner joins the note with live session state"
+  '("claude:fixture" idle "test" "/test")
+  (map (lambda (key) (assq-ref owner key)) '(session status name cwd)))
+(test-equal "commit-owner returns the full commit name" (commit-id repo "HEAD") (assq-ref owner 'commit))
+(git-in "commit" "-q" "--allow-empty" "-m" "second")
+(record-commit! repo "HEAD" "claude:missing")
+(test-equal "a session that no longer exists is gone" 'gone
+  (assq-ref (commit-owner repo "HEAD" #:inspector inspector) 'status))
+(git-in "mv" "a" "b")
+(put (string-append repo "/c") "c\n")
+(git-in "add" "c")
+(test-equal "staged paths are absolute and list both sides of a rename"
+  (map (lambda (name) (string-append (canonicalize-path repo) "/" name)) '("a" "b" "c"))
+  (sort (staged-paths repo) string<?))
 (define workspace (make-workspace))
 (test-equal "the trusted workspace imports srfi-1" "(2 4)"
   (assq-ref (workspace-evaluate workspace "(filter-map (lambda (n) (and (even? n) n)) '(1 2 3 4))") 'value))
 (test-assert "a trusted unbound name gets spelling suggestions"
   (string-contains (assq-ref (workspace-evaluate workspace "(sesion-list)") 'value) "did you mean session-list"))
-(test-equal "trusted workspace installs all API procedures" "(#t #t #t)"
-  (assq-ref (workspace-evaluate workspace "(map procedure? (list session-list session-ref session-changes))") 'value))
+(test-equal "trusted workspace installs all API procedures" "(#t #t #t #t)"
+  (assq-ref (workspace-evaluate workspace "(map procedure? (list session-list session-ref session-changes commit-owner))") 'value))
 (test-equal "workspace binding accepts positional cursor before keywords" 'ok
   (assq-ref (workspace-evaluate workspace
     "(define baseline (session-changes #:provider 'process #:fields '(id))) (session-changes (assq-ref baseline 'cursor) #:provider 'process #:fields '(id))") 'status))
