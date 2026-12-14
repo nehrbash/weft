@@ -218,6 +218,8 @@
 (define (git-in . args)
   (unless (zero? (apply system* "git" "-C" repo args))
     (error "git failed" args)))
+;; A global post-commit hook would attribute the fixture commit to the agent running the tests.
+(setenv "GIT_CONFIG_GLOBAL" "/dev/null")
 (git-in "init" "-q")
 ;; record-commit! writes a notes commit, which needs an identity the build sandbox lacks.
 (git-in "config" "user.name" "t")
