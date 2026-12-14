@@ -191,7 +191,8 @@
     (test-assert "stable session differs from provider ID" (and session (not (equal? "fixture-1" session))))
     (test-equal "remote cwd cannot redirect owner execution" directory
       (get (get (find (lambda (request) (equal? "session/new" (get request "method"))) (requests)) "params") "cwd"))
-    (test-equal "provider cannot ask Dell to execute terminals" '()
+    (test-equal "provider gets prompt suggestions but no terminal or file capability"
+      '(("session" . (("promptSuggestions" . ()))))
       (get (get (car (requests)) "params") "clientCapabilities"))
     (define b (open-client))
     (initialize b)

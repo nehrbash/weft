@@ -681,7 +681,9 @@
     (set-profile-state! profile 'starting)
     (forward! profile #f
       '(("jsonrpc" . "2.0") ("id" . 0) ("method" . "initialize")
-        ("params" . (("protocolVersion" . 1) ("clientCapabilities" . ())
+        ;; promptSuggestions makes Claude's adapter send the CLI's predicted next prompt.
+        ("params" . (("protocolVersion" . 1)
+                     ("clientCapabilities" . (("session" . (("promptSuggestions" . ())))))
                      ("clientInfo" . (("name" . "weft") ("version" . "1")))))) #f #f)
     (set-profile-thread! profile (call-with-new-thread (lambda () (run-provider broker profile))))))
 
