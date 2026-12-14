@@ -27,6 +27,7 @@ case \"$form\" in
   *buffer-modified-p*) echo '\"(\\\"/tmp/a.org\\\")\"' ;;
   *timeout*) echo \"\\\"$1\\\"\" ;;
   *raw*) echo t ;;
+  *hang*) exec sleep 30 ;;
   *) echo '\"ok\"' ;;
 esac
 echo end >> \"$WEFT_EMACS_LOG\"
@@ -54,6 +55,13 @@ echo end >> \"$WEFT_EMACS_LOG\"
   (test-equal "failures are counted" 1 (assq-ref status 'failures))
   (test-equal "unsaved file buffers are listed" '("/tmp/a.org") (assq-ref status 'modified))
   (test-equal "no call is running between calls" #f (assq-ref status 'current)))
+
+(let ((start (current-time)))
+  (test-error "a client that outlives its timeout is killed" #t (emacs-eval "(hang)" #:timeout 1))
+  (test-assert "the kill comes soon after the timeout" (< (- (current-time) start) 10))
+  (test-equal "a hung Emacs counts as unreachable" '(#f #t) transitions))
+(test-equal "a call after the kill runs" "ok" (emacs-eval "(ok)"))
+(set! transitions '(#t))
 
 (test-error "an unreachable server raises" #t (emacs-eval "(down)"))
 (test-equal "losing the server is a transition" '(#f #t) transitions)

@@ -29,8 +29,13 @@
 (define (seconds-since start)
   (/ (round (* 100.0 (/ (- (get-internal-real-time) start) internal-time-units-per-second))) 100))
 
+;;; emacsclient's own --timeout does not fire while Emacs is busy in a loop, so a deadline this
+;;; long past TIMEOUT kills the client; otherwise one call holds the lock and every caller waits.
+(define client-grace 2)
+
 (define (spawn-emacsclient form timeout)
-  "Run emacsclient on FORM; return (EXIT . TEXT). Kills the client if the caller unwinds first."
+  "Run emacsclient on FORM; return (EXIT . TEXT). Kills the client if the caller unwinds first
+or it outlives TIMEOUT by client-grace seconds."
   (match-let* (((read-end . write-end) (pipe))
                (null (open-input-file "/dev/null"))
                (pid (spawn "emacsclient"
@@ -38,7 +43,14 @@
                                  (format #f "--timeout=~a" (max 1 (inexact->exact (ceiling timeout))))
                                  "-e" form)
                            #:input null #:output write-end #:error write-end))
-               (reaped #f))
+               (reaped #f)
+               (expired #f)
+               (watchdog (call-with-new-thread
+                          (lambda ()
+                            (usleep (inexact->exact (round (* 1000000 (+ timeout client-grace)))))
+                            (unless reaped
+                              (set! expired #t)
+                              (false-if-exception (kill pid SIGKILL)))))))
     (close-port null)
     (close-port write-end)
     (dynamic-wind
@@ -48,8 +60,13 @@
           (match (waitpid pid)
             ((_ . status)
              (set! reaped #t)
-             (cons (or (status:exit-val status) 1) text)))))
+             (if expired
+                 (cons 1 (format #f "emacsclient timed out after ~as: Emacs is not responding"
+                                 (+ timeout client-grace)))
+                 (cons (or (status:exit-val status) 1) text))))))
       (lambda ()
+        (set! reaped #t)
+        (cancel-thread watchdog)
         (close-port read-end)
         (unless reaped
           (false-if-exception (kill pid SIGKILL))
