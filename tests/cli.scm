@@ -53,6 +53,21 @@
 (define (entry-texts reply)
   (map (lambda (entry) (assoc-ref entry "text")) (vector->list (assoc-ref (cdr reply) "entries"))))
 
+(define (help-output args)
+  (let* ((output (open-output-string))
+         (status (parameterize ((current-output-port output)) (main args))))
+    (cons status (get-output-string output))))
+
+(for-each
+  (lambda (args)
+    (let ((result (help-output args)))
+      (test-equal (string-append (string-join args " ") " exits 0") 0 (car result))
+      (test-assert (string-append (string-join args " ") " prints usage")
+        (string-prefix? "Usage: weft " (cdr result)))))
+  '(("wait" "--help") ("wait" "-h") ("daemon" "--help") ("eval" "-h") ("claim" "--help")
+    ("release" "-h") ("inbox" "--help") ("owner" "--help") ("owner" "approve" "-h")
+    ("agent" "profile" "--help") ("acp" "--help") ("session-send" "--help")))
+
 (define (bridge command)
   (let ((port (open-pipe* OPEN_BOTH "guile" "--no-auto-compile"
                         "-L" (string-append root "/modules")
