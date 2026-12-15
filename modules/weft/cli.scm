@@ -360,6 +360,43 @@ when the daemon cannot answer."
                      (string-append "/tmp/weft-" (number->string (getuid))))
                  "/workspace.sock"))
 
+(define command-usage
+  '(("standalone" . "weft standalone")
+    ("daemon" . "weft daemon [SOCKET [STATE]]")
+    ("connect" . "weft connect [SOCKET]")
+    ("eval" . "weft eval [SOCKET] CODE")
+    ("emacs-eval" . "weft emacs-eval [--timeout SECONDS] FORM")
+    ("agent" . "weft agent profile/peer/profiles/list/import/request ...")
+    ("acp" . "weft acp [--observe] PROFILE")
+    ("agent-bridge" . "weft agent-bridge")
+    ("stage-bridge" . "weft stage-bridge")
+    ("stage-connect" . "weft stage-connect [HOST]")
+    ("workspace-daemon" . "weft workspace-daemon")
+    ("connect-workspace" . "weft connect-workspace")
+    ("workspace-eval" . "weft workspace-eval CODE")
+    ("wait" . "weft wait [--workspace] NAME [CURSOR [SECONDS]]")
+    ("claim" . "weft claim HOLDER PATH...")
+    ("release" . "weft release HOLDER [PATH...]")
+    ("claim-check" . "weft claim-check SESSION|--self PATH...")
+    ("claim-hook" . "weft claim-hook PROVIDER")
+    ("git-hook" . "weft git-hook pre-commit|post-commit")
+    ("notify-hook" . "weft notify-hook PROVIDER")
+    ("commit-owner" . "weft commit-owner REPO REV...")
+    ("owner" . "weft owner inspect | view | approve/reject [--generation GENERATION] ID EXPECTED | archive ID")
+    ("inbox" . "weft inbox")
+    ("codex-send" . "weft codex-send THREAD PROMPT")
+    ("codex-list" . "weft codex-list")
+    ("session-send" . "weft session-send TARGET PROMPT")))
+
+(define (help-request args)
+  "The usage line when ARGS ask for help of a known subcommand, else #f."
+  (match args
+    (((? (lambda (command) (assoc command command-usage)) command) (or "--help" "-h") . _)
+     (assoc-ref command-usage command))
+    (((and command (or "agent" "owner" "acp")) _ (or "--help" "-h") . _)
+     (assoc-ref command-usage command))
+    (_ #f)))
+
 (define* (main args #:key (initialize (lambda (module) #t)))
   "Run standalone MCP, a shared daemon, a bridge, or one Scheme evaluation."
   (define* (connect path #:optional isolated?)
@@ -383,6 +420,9 @@ when the daemon cannot answer."
       (newline)
       (if (eq? 'ok (assq-ref result 'status)) 0 1)))
   (match args
+    ((? help-request)
+     (format #t "Usage: ~a~%" (help-request args))
+     0)
     (("agent" . rest) (agent-command rest))
     (("agent-bridge") (agent-bridge))
     (("stage-bridge") (stage-bridge))
