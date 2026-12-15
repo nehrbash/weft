@@ -5,7 +5,7 @@
   #:use-module (rnrs bytevectors)
   #:use-module (json)
   #:use-module (srfi srfi-1)
-  #:export (ownership-init! session-upsert-sql session-cleanup-sql
+  #:export (ownership-init! session-upsert-sql session-cleanup-sql sticky-claim-grace
             canonical-path claims-acquire! claims-release! claims-list claims-import!))
 
 (define (canonical-path path)
@@ -28,6 +28,7 @@
         "CREATE TABLE IF NOT EXISTS broker_operations (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
         "CREATE TABLE IF NOT EXISTS claims (path TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn TEXT NOT NULL, sticky INTEGER NOT NULL CHECK(sticky IN (0,1)))"
         "CREATE TABLE IF NOT EXISTS claim_quarantine (path TEXT PRIMARY KEY, holder TEXT NOT NULL, sticky INTEGER NOT NULL, reason TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS session_retained (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, since INTEGER NOT NULL)"
         "CREATE TABLE IF NOT EXISTS claim_imports (digest TEXT PRIMARY KEY)"
         "CREATE TABLE IF NOT EXISTS ownership_events (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, path TEXT NOT NULL)"))
     #:transaction? #t))
@@ -36,10 +37,20 @@
   (sql "INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,provider=excluded.provider,profile=excluded.profile,cwd=excluded.cwd,title=excluded.title,status=excluded.status,turn=excluded.turn,generation=excluded.generation,payload=excluded.payload,native=excluded.native"
        id (or owner 'null) (or provider 'null) profile cwd title status (or turn "") generation payload (or native 'null)))
 
-(define (session-cleanup-sql)
+;; Every session reads as retained after a broker restart until its client
+;; reattaches, so sticky claims outlive a short retention and end after a long one.
+(define sticky-claim-grace (* 24 60 60))
+
+(define* (session-cleanup-sql #:optional (now (current-time)))
   (list
+    (sql "INSERT INTO session_retained(session,since) SELECT id,? FROM sessions WHERE status='retained' ON CONFLICT(session) DO NOTHING" now)
+    (sql "DELETE FROM session_retained WHERE session IN (SELECT id FROM sessions WHERE status<>'retained')")
     (sql "INSERT INTO ownership_events(holder,path) SELECT COALESCE(s.owner,s.id),c.path FROM claims c JOIN sessions s ON s.id=c.session WHERE c.sticky=0 AND (s.status<>'active' OR c.turn<>s.turn)")
-    (sql "DELETE FROM claims WHERE sticky=0 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=claims.session AND (s.status<>'active' OR claims.turn<>s.turn))")))
+    (sql "DELETE FROM claims WHERE sticky=0 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=claims.session AND (s.status<>'active' OR claims.turn<>s.turn))")
+    (sql "INSERT INTO ownership_events(holder,path) SELECT COALESCE(s.owner,s.id),c.path FROM claims c JOIN sessions s ON s.id=c.session JOIN session_retained r ON r.session=c.session WHERE c.sticky=1 AND r.since<=?"
+         (- now sticky-claim-grace))
+    (sql "DELETE FROM claims WHERE sticky=1 AND session IN (SELECT session FROM session_retained WHERE since<=?)"
+         (- now sticky-claim-grace))))
 
 (define (expect count statement) (acons "expect" count statement))
 
