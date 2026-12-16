@@ -127,6 +127,30 @@
       (get (dispatch '(("op" . "profiles"))) "profiles")))
   (acp-close isolated))
 
+(let* ((isolated (make-acp-broker #f))
+       (module (resolve-module '(weft acp)))
+       (dispatch (lambda (request) (acp-dispatch isolated request)))
+       (import! (lambda (provider)
+                  (get (dispatch `(("op" . "import") ("profile" . "prune") ("sessionId" . ,provider)))
+                       "sessionId")))
+       (ids (lambda () (map (lambda (s) (get s "sessionId"))
+                            (vector->list (get (dispatch '(("op" . "sessions"))) "sessions"))))))
+  (dispatch `(("op" . "profile-put") ("name" . "prune") ("cwd" . ,directory) ("argv" . #("true"))))
+  (let ((attached (import! "attached")))
+    ((record-modifier (module-ref module '<session>) 'loaded)
+     ((module-ref module 'find-session) isolated attached) #t)
+    (import! "stale")
+    ((module-ref module 'make-room!) isolated
+     (+ (current-time) (module-ref module 'retained-session-lifetime)))
+    (test-equal "expired detached sessions are pruned and attached ones kept" (list attached) (ids))
+    (let ((oldest (import! "oldest")))
+      (for-each (lambda (n) (import! (number->string n)))
+                (iota (- (module-ref module 'session-limit) 2)))
+      (test-assert "the session limit evicts the oldest detached session"
+        (let ((newest (import! "newest")))
+          (and (member newest (ids)) (not (member oldest (ids))) (member attached (ids)))))))
+  (acp-close isolated))
+
 (dynamic-wind
   (lambda () #t)
   (lambda ()

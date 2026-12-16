@@ -398,6 +398,42 @@
 
 (define (session-clients broker session)
   (filter (lambda (c) (eq? session (client-session c))) (broker-clients broker)))
+
+(define session-limit 128)
+;; Provider transcripts outlive the broker, so a forgotten session can be
+;; imported again; keeping it here only costs a slot.
+(define retained-session-lifetime (* 7 24 60 60))
+
+(define (detached? broker session)
+  (not (or (session-prompt session) (session-loading session) (session-loaded? session)
+           (pair? (session-clients broker session)))))
+
+(define (forget-session! broker session)
+  (let ((profile (session-profile session)))
+    (set-broker-sessions! broker (delq session (broker-sessions broker)))
+    (revoke-credentials! broker (lambda (s) (not (eq? s session))))
+    (when (and (string-prefix? "emacs-" (j (profile-definition profile) "name"))
+               (not (eq? 'starting (profile-state profile)))
+               (not (any (lambda (s) (eq? profile (session-profile s))) (broker-sessions broker)))
+               (not (any (lambda (c) (eq? profile (client-profile c))) (broker-clients broker))))
+      (forget-profile! broker profile))))
+
+(define* (make-room! broker #:optional (now (current-time)))
+  "Forget detached sessions retained past their lifetime, then the oldest
+detached ones while the broker is at its session limit."
+  (let* ((rows (car (database-call (broker-path broker)
+                      (list (sql-query "SELECT session, since FROM session_retained ORDER BY since, rowid")))))
+         (before (length (broker-sessions broker))))
+    (for-each (lambda (row)
+                (let ((session (find (lambda (s) (equal? (vector-ref row 0) (session-id s)))
+                                     (broker-sessions broker))))
+                  (when (and session (detached? broker session)
+                             (or (<= (vector-ref row 1) (- now retained-session-lifetime))
+                                 (>= (length (broker-sessions broker)) session-limit)))
+                    (forget-session! broker session))))
+              (vector->list rows))
+    (unless (= before (length (broker-sessions broker))) (save! broker))))
+
 (define (session-configuring? session)
   (any (lambda (entry)
          (and (eq? session (list-ref (cdr entry) 4))
@@ -760,7 +796,8 @@
             operation session)))))
 
 (define (new-session! broker client message operation)
-  (when (>= (length (broker-sessions broker)) 128) (error "Hosted session limit reached; use weft agent forget for old detached sessions"))
+  (make-room! broker)
+  (when (>= (length (broker-sessions broker)) session-limit) (error "Hosted session limit reached; every session is busy or attached"))
   (let* ((profile (client-profile client))
          (session (%session (string-append (broker-owner broker) ":" (identity))
                             profile #f '() #f '() 0 #f #f #f client))
@@ -980,18 +1017,11 @@
          (save! broker)
          '(("forgotten" . #t)))
         ((equal? op "forget")
-         (let* ((session (find-session broker (j request "sessionId")))
-                (profile (session-profile session)))
+         (let ((session (find-session broker (j request "sessionId"))))
            (when (or (session-prompt session) (session-loading session)
                      (pair? (session-clients broker session)))
              (error "Session is busy or attached; close its views before forgetting it"))
-           (set-broker-sessions! broker (delq session (broker-sessions broker)))
-           (revoke-credentials! broker (lambda (s) (not (eq? s session))))
-           (when (and (string-prefix? "emacs-" (j (profile-definition profile) "name"))
-                      (not (eq? 'starting (profile-state profile)))
-                      (not (any (lambda (s) (eq? profile (session-profile s))) (broker-sessions broker)))
-                      (not (any (lambda (c) (eq? profile (client-profile c))) (broker-clients broker))))
-             (forget-profile! broker profile))
+           (forget-session! broker session)
            (save! broker)
            '(("forgotten" . #t))))
         ((equal? op "sessions")
@@ -1010,7 +1040,8 @@
            (if old `(("sessionId" . ,(session-id old)))
                (let ((session (%session (string-append (broker-owner broker) ":" (identity)) profile provider
                                         '() #f '() 0 #f #f #f #f)))
-                 (when (>= (length (broker-sessions broker)) 128) (error "Hosted session limit reached; use weft agent forget for old detached sessions"))
+                 (make-room! broker)
+                 (when (>= (length (broker-sessions broker)) session-limit) (error "Hosted session limit reached; every session is busy or attached"))
                  (set-broker-sessions! broker (cons session (broker-sessions broker))) (save! broker)
                  `(("sessionId" . ,(session-id session)))))))
         ((equal? op "operation-status")
