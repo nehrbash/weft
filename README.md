@@ -498,13 +498,15 @@ session; claims reference its database row and current turn. Paths are canonical
 not-yet-created files resolve to the claimed location, and a directory claim
 covers everything below it. The broker releases transient claims when their turn
 finishes or is interrupted. `#:sticky #t` keeps ownership across turns until
-explicit release or session retirement. Unversioned Stop hooks cannot release a
+explicit release, session retirement, or 15 minutes without a client attached
+to the session, which covers reattaching after a broker restart. Unversioned
+Stop hooks cannot release a
 newer turn's claims. Every release emits
 `(topic resource-released)`, so a blocked agent can `watch!` it and `weft wait`.
 `weft claim`, `weft release` and `weft claim-check` do the same from a shell.
 Legacy claims without verified ownership remain visible as quarantined records
-and protect their paths until explicitly released; migration retries cannot
-resurrect released records.
+and protect their paths while their holder has a client attached; migration
+retries cannot resurrect released records.
 Direct/native sessions remain discoverable but cannot acquire claims without
 broker-owned execution. Pending wake-ups survive restart. Dispatch commits before
 external execution; an interrupted send is reported with an uncertain outcome

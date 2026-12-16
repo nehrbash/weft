@@ -38,8 +38,13 @@
        id (or owner 'null) (or provider 'null) profile cwd title status (or turn "") generation payload (or native 'null)))
 
 ;; Every session reads as retained after a broker restart until its client
-;; reattaches, so sticky claims outlive a short retention and end after a long one.
-(define sticky-claim-grace (* 24 60 60))
+;; reattaches, so sticky claims survive that window and end with the session.
+(define sticky-claim-grace (* 15 60))
+
+;; Legacy claims have no session to end with: they last while their holder
+;; has a client attached.
+(define unheld-quarantine
+  "NOT EXISTS(SELECT 1 FROM sessions s WHERE (s.owner=claim_quarantine.holder OR s.id=claim_quarantine.holder) AND s.status<>'retained')")
 
 (define* (session-cleanup-sql #:optional (now (current-time)))
   (list
@@ -50,7 +55,10 @@
     (sql "INSERT INTO ownership_events(holder,path) SELECT COALESCE(s.owner,s.id),c.path FROM claims c JOIN sessions s ON s.id=c.session JOIN session_retained r ON r.session=c.session WHERE c.sticky=1 AND r.since<=?"
          (- now sticky-claim-grace))
     (sql "DELETE FROM claims WHERE sticky=1 AND session IN (SELECT session FROM session_retained WHERE since<=?)"
-         (- now sticky-claim-grace))))
+         (- now sticky-claim-grace))
+    (sql (string-append "INSERT INTO ownership_events(holder,path) SELECT holder,path FROM claim_quarantine WHERE "
+                        unheld-quarantine))
+    (sql (string-append "DELETE FROM claim_quarantine WHERE " unheld-quarantine))))
 
 (define (expect count statement) (acons "expect" count statement))
 

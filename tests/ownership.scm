@@ -53,7 +53,17 @@
 (test-equal "unverified legacy claims are explicit" "legacy ownership unverified"
   (assoc-ref (car (claims-list path)) "status"))
 (test-error "quarantined path stays protected" #t (claims-acquire! path "codex:b" '("/legacy/child") #f))
-(claims-release! path "codex:missing" #f)
+(database-call path (session-cleanup-sql) #:transaction? #t)
+(test-equal "a legacy claim without a live holder expires" '() (claims-list path))
+(test-assert "legacy expiry is announced"
+  (member "/legacy" (map (lambda (row) (vector-ref row 0))
+                         (vector->list (car (database-call path (list (sql-query "SELECT path FROM ownership_events"))))))))
+(database-call path (list (session "host:b" "codex:b" "turn-6" "idle")) #:transaction? #t)
+(claims-import! path '((("path" . "/legacy-b") ("holder" . "codex:b") ("sticky" . #f))))
+(database-call path (session-cleanup-sql) #:transaction? #t)
+(test-equal "a legacy claim lasts while its holder is attached" '("/legacy-b")
+  (map (lambda (row) (assoc-ref row "path")) (claims-list path)))
+(claims-release! path "codex:b" #f)
 (claims-import! path legacy)
 (test-equal "retrying migration does not resurrect a released claim" '() (claims-list path))
 (database-close! path)
