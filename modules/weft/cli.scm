@@ -412,6 +412,7 @@ when the daemon cannot answer."
                  #:evaluate
                  (lambda (code seconds)
                    (remote-evaluate path code #:seconds seconds
+                                    #:caller (agent-session)
                                     #:credential (and isolated? (getenv "WEFT_PARTICIPANT_CREDENTIAL"))
                                     #:expected-owner (and isolated? (getenv "WEFT_WORKSPACE_OWNER"))))))
   (define (evaluate path code)

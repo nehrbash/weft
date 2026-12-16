@@ -3,13 +3,23 @@
   #:use-module (ice-9 regex)
   #:use-module (ice-9 textual-ports)
   #:use-module (srfi srfi-1)
-  #:export (%attribution-ref agent-session commit-id commit-session record-commit! staged-paths))
+  #:export (%attribution-ref agent-session caller-label current-caller
+            commit-id commit-session record-commit! staged-paths))
 
 ;; git push sends refs/notes/* only when asked, so attribution stays local to the host
 ;; whose sessions made the commits.
 (define %attribution-ref "refs/notes/agents")
 
 (define session-pattern (make-regexp "^(claude|codex):[A-Za-z0-9._-]+$"))
+
+;; The session a connection says it serves, bound for one evaluation. The label is
+;; unauthenticated: use it for attribution and statistics, never for authority.
+(define current-caller (make-parameter #f))
+
+(define (caller-label value)
+  "VALUE when it names a Claude or Codex session as PROVIDER:ID, else #f."
+  (and (string? value) (<= (string-length value) 128)
+       (regexp-exec session-pattern value) value))
 
 (define* (agent-session #:optional (lookup getenv))
   "Return the Claude or Codex session running this process as PROVIDER:ID, or #f."

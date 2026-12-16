@@ -2,6 +2,7 @@
   #:use-module (weft runtime)
   #:use-module (weft transport)
   #:use-module (weft acp-transport)
+  #:use-module (weft attribution)
   #:use-module (weft state)
   #:use-module (srfi srfi-1)
   #:use-module (ice-9 threads)
@@ -146,25 +147,26 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
 (define (evaluate-request workspace request source-limit trusted-actor?)
   (catch #t
     (lambda ()
-      (let* ((code (assoc-ref request "code"))
-             (seconds (if (assoc "seconds" request)
-                          (assoc-ref request "seconds") 30))
-             (context (caller-context request code))
-             (trusted (and trusted-actor? (decode-trusted (assoc-ref request "trusted"))))
-             (recovered (and trusted-actor? (not (procedure? workspace)) (assoc "recover" request)
-                             (recover-workspace! workspace (assoc-ref request "recover"))))
-             (result (cond ((and (procedure? workspace) trusted) (workspace code seconds context trusted))
-                           ((and (procedure? workspace) context) (workspace code seconds context))
-                           ((procedure? workspace) (workspace code seconds))
-                           (trusted (workspace-evaluate workspace code #:seconds seconds
-                                                        #:source-limit source-limit #:trusted trusted))
-                           (else (workspace-evaluate workspace code #:seconds seconds #:source-limit source-limit))))
-             (result (cond ((and context (assoc-ref context "verified"))
-                            (acons 'participant (assoc-ref context "participant") result))
-                           (context (acons 'credential-error (assoc-ref context "error") result))
-                           (else result))))
-        (unless (procedure? workspace) (workspace-tick! workspace))
-        (format-result result)))
+      (parameterize ((current-caller (caller-label (assoc-ref request "caller"))))
+        (let* ((code (assoc-ref request "code"))
+               (seconds (if (assoc "seconds" request)
+                            (assoc-ref request "seconds") 30))
+               (context (caller-context request code))
+               (trusted (and trusted-actor? (decode-trusted (assoc-ref request "trusted"))))
+               (recovered (and trusted-actor? (not (procedure? workspace)) (assoc "recover" request)
+                               (recover-workspace! workspace (assoc-ref request "recover"))))
+               (result (cond ((and (procedure? workspace) trusted) (workspace code seconds context trusted))
+                             ((and (procedure? workspace) context) (workspace code seconds context))
+                             ((procedure? workspace) (workspace code seconds))
+                             (trusted (workspace-evaluate workspace code #:seconds seconds
+                                                          #:source-limit source-limit #:trusted trusted))
+                             (else (workspace-evaluate workspace code #:seconds seconds #:source-limit source-limit))))
+               (result (cond ((and context (assoc-ref context "verified"))
+                              (acons 'participant (assoc-ref context "participant") result))
+                             (context (acons 'credential-error (assoc-ref context "error") result))
+                             (else result))))
+          (unless (procedure? workspace) (workspace-tick! workspace))
+          (format-result result))))
     (lambda args '((error . "Invalid evaluation request")))))
 
 (define (console-reply evaluate request)
@@ -290,12 +292,14 @@ an explicit context without an actor is an anonymous caller. Anything malformed 
     (or (assoc-ref reply "result")
         (error (assoc-ref reply "error")))))
 
-(define* (remote-evaluate path code #:key (seconds 30) credential expected-owner trusted recover)
+(define* (remote-evaluate path code #:key (seconds 30) credential expected-owner trusted recover caller)
   "Evaluate in a shared workspace; disconnecting retains its state and jobs.
 CREDENTIAL, when a string, travels in the envelope for the host to verify.
-TRUSTED is the host's private context for an isolated worker; a public socket ignores it."
+TRUSTED is the host's private context for an isolated worker; a public socket ignores it.
+CALLER labels the session this connection serves, as current-caller sees it."
   (let* ((reply (transport-request path
                   `((code . ,code) (seconds . ,seconds)
+                    ,@(if (caller-label caller) `((caller . ,caller)) '())
                     ,@(if (string? credential) `((credential . ,credential)) '())
                     ,@(if (and (string? credential) (string? expected-owner)) `((expectedOwner . ,expected-owner)) '())
                     ,@(if trusted `((trusted . ,trusted)) '())

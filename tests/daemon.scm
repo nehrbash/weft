@@ -43,6 +43,13 @@
       (assoc-ref (remote-agent-list path) "sessions"))
     (test-equal "initializer available" "42"
       (assq-ref (remote-evaluate path "initialized") 'value))
+    (let ((caller (lambda (label)
+                    (assq-ref (remote-evaluate path "((@ (weft attribution) current-caller))"
+                                               #:caller label)
+                              'value))))
+      (test-equal "evaluation sees the connection's session" "\"claude:abc-1\"" (caller "claude:abc-1"))
+      (test-equal "a malformed session label is dropped" "#f" (caller "root; rm"))
+      (test-equal "no label, no caller" "#f" (caller #f)))
     (set! initial (remote-evaluate path "(define shared 9) shared"))
     (let ((controls (list->string (map integer->char (iota 32)))))
       (test-equal "control characters cross request and response transports" controls
