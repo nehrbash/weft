@@ -30,6 +30,11 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 `agent-shell-command-prefix' launches keep their original transport."
   :type '(repeat symbol))
 
+(defcustom weft-agent-restore-limit 4
+  "Number of most recently prompted tabs reopened at startup, or nil for all.
+The rest leave the saved list; their conversations stay resumable."
+  :type '(choice natnum (const :tag "All" nil)))
+
 (defvar weft-agent--records nil)
 (defvar weft-agent--loaded nil)
 (defvar weft-agent--timer nil)
@@ -40,6 +45,7 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 (defvar-local weft-agent--directory nil)
 (defvar-local weft-agent--agent nil)
 (defvar-local weft-agent--tracked nil)
+(defvar-local weft-agent--used nil)
 (defvar-local weft-agent--replacement nil)
 (defvar-local weft-agent--origin nil)
 (defvar-local weft-agent--resume nil)
@@ -156,7 +162,12 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
       (dolist (event '(init-finished session-title-changed session-restored))
         (agent-shell-subscribe-to
 		 :shell-buffer buffer :event event
-		 :on-event (lambda (_event) (weft-agent--save-safely))))))
+		 :on-event (lambda (_event) (weft-agent--save-safely))))
+      (agent-shell-subscribe-to
+       :shell-buffer buffer :event 'input-submitted
+       :on-event (lambda (_event)
+                   (with-current-buffer buffer
+                     (setq weft-agent--used (truncate (float-time))))))))
   (weft-agent--save-safely))
 
 (defun weft-agent--start (original &rest arguments)
@@ -327,6 +338,20 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 (defun weft-agent--key (record)
   (cons (alist-get 'target record) (alist-get 'session record)))
 
+(defun weft-agent--saved-record (target session)
+  (seq-find (lambda (record) (equal (weft-agent--key record) (cons target session)))
+            weft-agent--records))
+
+(defun weft-agent--recent (records)
+  "Return the RECORDS worth reopening, in their saved order.
+A tab that was never prompted has no conversation to load."
+  (let* ((used (seq-filter (lambda (record) (alist-get 'used record)) records))
+         (ranked (seq-sort-by (lambda (record) (alist-get 'used record)) #'> used))
+         (kept (if weft-agent-restore-limit
+                   (seq-take ranked weft-agent-restore-limit)
+                 ranked)))
+    (seq-filter (lambda (record) (memq record kept)) used)))
+
 (defun weft-agent--buffers ()
   (sort (seq-filter (lambda (buffer)
                       (buffer-local-value 'weft-agent--target buffer))
@@ -345,6 +370,10 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
       (setq weft-agent--session session)
       `((target . ,weft-agent--target) (session . ,session)
         (directory . ,weft-agent--directory) (name . ,(buffer-name))
+        ,@(when-let* ((used (or weft-agent--used
+                                (alist-get 'used (weft-agent--saved-record
+                                                  weft-agent--target session)))))
+            `((used . ,used)))
         ,@(when weft-agent--agent `((agent . ,weft-agent--agent)))
         ,@(when (and (boundp 'term-panel-group) term-panel-group)
             `((group . ,term-panel-group)))))))
@@ -504,10 +533,15 @@ NO-FOCUS starts the tab without displaying it."
       (weft-agent-start target (cdr (assoc selected choices)) directory))))
 
 (defun weft-agent-restore ()
-  "Reopen saved hosted tabs without submitting prompts.
-Unavailable sessions remain in the saved list for a later retry."
+  "Reopen recently used hosted tabs without submitting prompts.
+`weft-agent-restore-limit' bounds how many; an unavailable session among them
+stays in the saved list for a later retry."
   (interactive)
   (weft-agent--read)
+  (let ((recent (weft-agent--recent weft-agent--records)))
+    (unless (equal recent weft-agent--records)
+      (weft-agent--write-records recent)
+      (setq weft-agent--records recent)))
   (let ((records (copy-tree weft-agent--records)))
     (save-window-excursion
       (dolist (record records)

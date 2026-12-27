@@ -127,7 +127,7 @@
 
 (defun weft-agent-test--record (session)
   `((target . "redfish/codex") (session . ,session)
-    (directory . "/tmp/") (name . ,(concat "agent-" session))))
+    (directory . "/tmp/") (name . ,(concat "agent-" session)) (used . 1)))
 
 (ert-deftest weft-agent-state-roundtrip ()
   (weft-agent-test--with-state
@@ -202,6 +202,30 @@
               (weft-agent-restore)
               (should-not opened)))
         (let ((weft-agent--stopping t)) (kill-buffer buffer))))))
+
+(ert-deftest weft-agent-restore-reopens-only-recently-prompted-tabs ()
+  (weft-agent-test--with-state
+    (let ((weft-agent-restore-limit 2)
+          opened)
+      (weft-agent--write-records
+       (mapcar (lambda (entry)
+                 (let ((record (copy-tree (weft-agent-test--record (car entry)))))
+                   (setf (alist-get 'used record nil t) (cdr entry))
+                   record))
+               '(("newest" . 30) ("oldest" . 10) ("unprompted") ("newer" . 20))))
+      (cl-letf (((symbol-function 'weft-agent--buffers) (lambda () nil))
+                ((symbol-function 'weft-agent-start)
+                 (lambda (_target session &rest _)
+                   (push session opened)
+                   (error "Peer unavailable"))))
+        (weft-agent-restore)
+        (weft-agent-save))
+      (should (equal (nreverse opened) '("newest" "newer")))
+      (setq weft-agent--loaded nil)
+      (weft-agent--read)
+      (should (equal (mapcar (lambda (record) (alist-get 'session record))
+                             weft-agent--records)
+                     '("newest" "newer"))))))
 
 (ert-deftest weft-agent-close-forgets-only-closed-tab ()
   (weft-agent-test--with-state
@@ -441,7 +465,7 @@
                    (lambda (&rest _) (cl-incf subscriptions))))
           (weft-agent--initialize-client)
           (weft-agent--track (current-buffer))
-          (should (= subscriptions 3))
+          (should (= subscriptions 4))
           (should (memq #'weft-agent--on-kill kill-buffer-hook)))))))
 
 (ert-deftest weft-agent-profile-failure-does-not-start-directly ()
