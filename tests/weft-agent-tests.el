@@ -227,6 +227,49 @@
                              weft-agent--records)
                      '("newest" "newer"))))))
 
+(ert-deftest weft-agent-ended-conversations-are-not-reopened ()
+  (dolist (ending '(clear dismiss kill))
+    (weft-agent-test--with-state
+      (weft-agent--write-records (list (weft-agent-test--record "owner/old")))
+      (weft-agent--read)
+      (let ((tab (generate-new-buffer " *weft-ended*"))
+            (replacement (generate-new-buffer " *weft-ended-replacement*")))
+        (unwind-protect
+            (cl-letf (((symbol-function 'weft-agent--buffers)
+                       (lambda ()
+                         (seq-filter (lambda (buffer)
+                                       (and (buffer-live-p buffer)
+                                            (buffer-local-value 'weft-agent--target buffer)))
+                                     (list tab replacement))))
+                      ((symbol-function 'weft-agent--prune-failed-tabs) #'ignore))
+              (with-current-buffer tab
+                (setq-local weft-agent--target "redfish/codex"
+                            weft-agent--session "owner/old"
+                            weft-agent--directory "/tmp/"
+                            weft-agent--used 5
+                            agent-shell--state '((:session . ((:id . "owner/old"))))))
+              (pcase ending
+                ('clear (with-current-buffer tab
+                          (setq agent-shell--state '((:session . ((:id . "owner/new"))))))
+                        (weft-agent-save))
+                ('dismiss (weft-agent-dismiss tab))
+                ('kill (with-current-buffer replacement
+                         (setq-local weft-agent--target "redfish/codex"
+                                     weft-agent--session "owner/old"
+                                     weft-agent--directory "/tmp/"))
+                       (with-current-buffer tab
+                         (setq weft-agent--replacement replacement)
+                         (add-hook 'kill-buffer-hook #'weft-agent--on-kill nil t))
+                       (kill-buffer tab)
+                       (weft-agent-save)
+                       (should-not (buffer-live-p replacement))))
+              (setq weft-agent--loaded nil)
+              (weft-agent--read)
+              (should-not (weft-agent--recent weft-agent--records)))
+          (let ((weft-agent--stopping t))
+            (mapc (lambda (buffer) (when (buffer-live-p buffer) (kill-buffer buffer)))
+                  (list tab replacement))))))))
+
 (ert-deftest weft-agent-close-forgets-only-closed-tab ()
   (weft-agent-test--with-state
     (let* ((first (weft-agent-test--record "owner/one"))

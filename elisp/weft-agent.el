@@ -167,6 +167,7 @@ The rest leave the saved list; their conversations stay resumable."
        :shell-buffer buffer :event 'input-submitted
        :on-event (lambda (_event)
                    (with-current-buffer buffer
+                     (weft-agent--sync-session)
                      (setq weft-agent--used (truncate (float-time))))))))
   (weft-agent--save-safely))
 
@@ -362,12 +363,35 @@ A tab that was never prompted has no conversation to load."
                  (or (buffer-local-value 'term-panel--index right) 0))
             nil))))
 
+(defun weft-agent--forget (target session)
+  (setq weft-agent--records
+        (seq-remove (lambda (record)
+                      (equal (weft-agent--key record) (cons target session)))
+                    weft-agent--records)))
+
+(defun weft-agent--sync-session ()
+  "Return this tab's current session, forgetting one that `/clear' replaced."
+  (when-let* ((session (and (boundp 'agent-shell--state)
+                            (map-nested-elt agent-shell--state '(:session :id))))
+              ((not (equal session weft-agent--session))))
+    (when weft-agent--session
+      (weft-agent--forget weft-agent--target weft-agent--session)
+      (setq weft-agent--used nil))
+    (setq weft-agent--session session))
+  weft-agent--session)
+
+(defun weft-agent-dismiss (buffer)
+  "Keep BUFFER's tab running, but do not reopen it at startup.
+Prompting it again makes it eligible."
+  (with-current-buffer buffer
+    (when weft-agent--target
+      (weft-agent--forget weft-agent--target (weft-agent--sync-session))
+      (setq weft-agent--used nil)
+      (weft-agent--save-safely))))
+
 (defun weft-agent--record (buffer)
   (with-current-buffer buffer
-    (when-let* ((session (or (and (boundp 'agent-shell--state)
-                                 (map-nested-elt agent-shell--state '(:session :id)))
-                            weft-agent--session)))
-      (setq weft-agent--session session)
+    (when-let* ((session (weft-agent--sync-session)))
       `((target . ,weft-agent--target) (session . ,session)
         (directory . ,weft-agent--directory) (name . ,(buffer-name))
         ,@(when-let* ((used (or weft-agent--used
@@ -436,10 +460,10 @@ A tab that was never prompted has no conversation to load."
 (defun weft-agent--on-kill ()
   (when (timerp weft-agent--retry-timer) (cancel-timer weft-agent--retry-timer))
   (when (and weft-agent-mode (not weft-agent--stopping))
-    (let ((key (cons weft-agent--target weft-agent--session)))
-      (setq weft-agent--records
-            (seq-remove (lambda (record) (equal (weft-agent--key record) key))
-                        weft-agent--records)))
+    (when (buffer-live-p weft-agent--replacement)
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer weft-agent--replacement)))
+    (weft-agent--forget weft-agent--target (weft-agent--sync-session))
     (setq weft-agent--target nil)
     (weft-agent--write-records weft-agent--records)))
 
