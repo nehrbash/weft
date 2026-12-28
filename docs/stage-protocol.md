@@ -132,6 +132,13 @@ Snapshots are capped at 512 KiB. Missing or clipped history is explicit.
 Frontends must keep conversation text out of shared render data, screenshots,
 and semantic inspection, including captures in flight when a view opens.
 
+## Documents
+
+A `document` zone's data is `{format, source}`: `markdown` or `org` text of at
+most 65536 bytes, with 262144 bytes for all documents on the stage. The viewer
+typesets it and scrolls it inside the zone. Clicking a web or mail link opens it
+for the owner; any other target is refused with a notice.
+
 ## Images
 
 An `image` zone's snapshot data is metadata only: `{alt, width, height, bytes,

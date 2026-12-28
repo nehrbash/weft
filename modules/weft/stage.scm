@@ -400,6 +400,31 @@
                     ("bytes" . ,size) ("sha256" . ,(bytevector->base16-string (sha256 bytes))))
                   "image"))))
 
+(define document-limit 65536)
+(define document-budget 262144)
+
+(define (document-size source) (bytevector-length (string->utf8 source)))
+
+(define (normalize-document data)
+  (record-fields data
+                 `(("format" #t ,(lambda (value what)
+                                   (let ((name (if (symbol? value) (symbol->string value) value)))
+                                     (unless (member name '("markdown" "org"))
+                                       (fail 'invalid-data "~a must be markdown or org" what))
+                                     name)))
+                   ("source" #t ,(lambda (value what)
+                                   (unless (and (string? value) (<= (document-size value) document-limit))
+                                     (fail 'invalid-data "~a must be a string of at most ~a bytes" what document-limit))
+                                   value)))
+                 "document"))
+
+(define (document-bytes zones)
+  (fold (lambda (z total)
+          (if (equal? "document" (assq-ref z 'kind))
+              (+ total (document-size (assoc-ref (assq-ref z 'data) "source")))
+              total))
+        0 zones))
+
 (define (image-pixel-bytes zones)
   (fold (lambda (z total)
           (if (equal? "image" (assq-ref z 'kind))
@@ -425,6 +450,9 @@
     (list
       (supported 'text "Plain text. A value arriving on port value replaces the displayed text."
                  "string" '(("value" "in" "string")) normalize-text)
+      (supported 'document "A formatted page of Markdown or Org: headings, lists, checkboxes, tables, quotes, code and links. It scrolls inside its zone, and web and mail links open for the owner. Prefer it to text for reports and documentation."
+                 "{format: markdown|org, source: string of at most 65536 bytes}; all documents on the stage share 262144 bytes"
+                 '() normalize-document)
       (supported 'metric "One number or string. A value arriving on port value replaces it."
                  "number | string" '(("value" "in" "number")) normalize-metric)
       (supported 'stats "Up to 16 labelled values."
@@ -820,6 +848,7 @@ Invalidating a route deletes the inputs it provided and keeps the route."
                    zone))
          (zones (if old (replace-zone stage zone) (append (stage-zones stage) (list zone))))
          (pixels (and (eq? kind-name 'image) (image-pixel-bytes zones)))
+         (documents (and (eq? kind-name 'document) (document-bytes zones)))
          (stale (filter-map (lambda (r)
                               (and (equal? id (car (assq-ref r 'from)))
                                    (or (not same-kind?) (member (cadr (assq-ref r 'from)) cleared))
@@ -827,6 +856,8 @@ Invalidating a route deletes the inputs it provided and keeps the route."
                             (stage-routes stage))))
     (when (and pixels (> pixels image-pixel-budget))
       (fail 'limit "images would need ~a RGBA bytes; the stage allows ~a" pixels image-pixel-budget))
+    (when (and documents (> documents document-budget))
+      (fail 'limit "documents would need ~a bytes; the stage allows ~a" documents document-budget))
     (values (bump (revalidate
                     (clear-route-inputs (stage-with stage 'zones zones) stale)
                     id)
