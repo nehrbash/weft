@@ -124,6 +124,29 @@
 (define long-messages (drain long-view))
 (test-equal "many small updates remain attachable" 4204 (length long-messages))
 (test-equal "long replay preserves its load response" "long-load" (kind (list-ref long-messages 4200)))
+
+(define loading-view (open-view #t))
+(define loading-client (internal 'find-client broker loading-view))
+((eval '(lambda (client session)
+          (set-client-session! client session)
+          (set-session-loading! session client)
+          (set-session-history! session '()) (set-session-bytes! session 0)) module)
+ loading-client session)
+(define omitted '(("type" . "text") ("text" . "[image omitted from history]")))
+(define (update-of message) (assoc-ref (assoc-ref message "params") "update"))
+(define (screenshot-update content raw text)
+  (internal 'update-message session
+    `(("sessionUpdate" . "tool_call_update") ("status" . "completed")
+      ("content" . ,(vector `(("type" . "content") ("content" . ,content))))
+      ("rawOutput" . ,(vector raw `(("type" . "text") ("text" . ,text)))))))
+(internal 'broadcast! broker session
+  (screenshot-update '(("type" . "image") ("data" . "AAAA"))
+                     '(("type" . "image") ("source" . (("data" . "AAAA"))))
+                     (make-string 70000 #\x)))
+(test-equal "a loading session replays tool output without its bulk"
+  (update-of (screenshot-update omitted omitted
+               (string-append (make-string 65536 #\x) "\n[truncated in history]")))
+  (update-of (car (drain loading-view))))
 (acp-close broker)
 (test-end "acp-attach")
 (exit (if (zero? (test-runner-fail-count runner)) 0 1))
