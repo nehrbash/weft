@@ -4,6 +4,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-11)
   #:use-module (weft jobs)
+  #:use-module (weft tasks)
   #:use-module (weft discovery)
   #:use-module (weft orchestration)
   #:use-module (weft state)
@@ -12,6 +13,7 @@
   #:use-module (weft guide)
   #:use-module (weft sandbox)
   #:use-module (weft deadline)
+  #:use-module (rnrs bytevectors)
   #:use-module (weft emacs)
   #:use-module ((system vm vm) #:select (call-with-stack-overflow-handler))
   #:use-module (ice-9 exceptions)
@@ -22,7 +24,7 @@
             workspace-close workspace-tick!))
 
 (define-record-type <workspace>
-  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns identity recovery-marker)
+  (%make-workspace module generation jobs orchestration path saved advice zones snapshot isolated effects external-persistence stage actor stage-ops mirror effect-view guide ns identity recovery-marker tasks sources)
   workspace?
   (module workspace-module)
   (generation workspace-generation)
@@ -45,7 +47,10 @@
   (guide workspace-guide set-workspace-guide!)
   (ns workspace-ns)
   (identity workspace-identity set-workspace-identity!)
-  (recovery-marker workspace-recovery-marker))
+  (recovery-marker workspace-recovery-marker)
+  ;; Only the trusted workspace has tasks and definition sources.
+  (tasks workspace-tasks)
+  (sources workspace-sources))
 
 ;; Isolated workspaces split evaluation into a base module (Weft API and sandbox builtins),
 ;; a legacy namespace (saved data and code) and one module per verified participant.
@@ -389,7 +394,7 @@
 (define (workspace-help workspace)
   "Describe this workspace's available operations and authority."
   (append
-    '((discovery . "Find functions by evaluating code. (workspace-functions #:prefix \"stage-\" #:limit 32) returns total, returned, remaining, next, truncated and entries of (name origin kind summary), sorted by name, never values; when remaining is positive pass next as #:after for the next page. (workspace-describe 'stage-emit!) returns origin, kind, signature, arity and documentation. Origin weft is a Weft function, user-defined is a workspace-defined binding, redefined replaced a built-in or Weft name, built-in is ordinary Scheme; origin describes the binding now and says nothing about who defined it. (procedure-documentation f) reads a docstring, and a docstring in a saved definition survives restart. workspace-help lists topics; workspace-functions lists bindings.")
+    '((discovery . "Find functions by evaluating code. (workspace-functions #:prefix \"stage-\" #:limit 32) returns total, returned, remaining, next, truncated and entries of (name origin kind summary), sorted by name, never values; when remaining is positive pass next as #:after for the next page. (workspace-describe 'stage-emit!) returns origin, kind, signature, arity and documentation. Origin weft is a Weft function, user-defined is a workspace-defined binding, redefined replaced a built-in or Weft name, built-in is ordinary Scheme; origin describes the binding now and says nothing about who defined it. (procedure-documentation f) reads a docstring, and a docstring in a saved definition survives restart.")
       (namespaces . "In the isolated workspace each verified participant has its own namespace: a define lands there, so two participants can use the same name without collision. Anonymous sessions share one namespace with no authority. Saved definitions and data (saved-define!, saved-set!) live in one explicitly shared, last-write-wins legacy namespace that every participant can read by bare name; saved names cannot reuse a Weft API or built-in name. A saved expression runs as (let () EXPRESSION) and must yield exactly one value; it may use only the API, built-ins and other saved names, so a participant-private helper fails at its first call: bundle helpers inside the expression. On restart an entry that no longer evaluates, or whose name is now an API name, is quarantined with its payload kept (workspace-state shows quarantined). (forget! 'name) unbinds a name in your namespace for new lookups only; a function that already resolved it keeps working, and a later local define does not rebind code that already ran through an import. (share! 'name) publishes your documented procedure as OWNER/name (32 per participant); (shared-call 'OWNER/name arg ...) copies plain-data arguments in and the single plain-data result out and drops effect authority by blocking Weft write APIs for effects, stage, saved values, zones, messages and advice. This does not make Scheme execution pure: closures and mutable legacy values can still change in memory. Bare-binding mutations are ephemeral; saved expressions restore on restart. (unshare! 'name) withdraws one. If the evaluation that shares or re-shares a name fails, the name ends unshared and the previous closure is not restored; share again after fixing it. Advice handlers must be saved definitions; command-invoke resolves your namespace, then the saved one, then the API.")
       (stage . "The shared stage holds typed zones, routes, layout, driver control and decisions; the owner console renders it. (stage-kinds) lists zone kinds with schema, ports and support status; unsupported kinds are refused. Reports and docs: (stage-publish! 'id 'document '((format . \"markdown\") (source . \"# Title\"))) or \"org\" is typeset and scrolls. (stage-publish! 'id 'form '((who \"Who\" text) (kind \"Kind\" choice \"a\" \"b\"))) or (stage-publish! 'id 'table '((name n) (a 1))) publishes; add #:access 'shared to let others replace it. (stage-publish! 'id 'image `((png . ,BASE64) (alt . \"what it shows\"))) publishes one PNG: padded base64 of at most 94208 bytes, each side at most 1024 pixels, required alt of 1..512 characters, and at most 8 MiB of RGBA pixels across all images on the stage. Snapshots and look omit the PNG bytes. Look can return rendered inspection images. (stage-snapshot) and (stage-look 'id) read state; look shows the owner's actual render report and errors, so check it before telling the owner to look. Answers appear under zone outputs, e.g. outputs.submit. Control: the owner locks or unlocks the stage; a verified participant calls (stage-acquire!) when unlocked; in the isolated workspace the request is queued, so read the lease epoch from (stage-control) on the next call, then pass it to (stage-layout! EPOCH '((id x y width height))), (stage-connect! EPOCH 'route 'from-zone 'from-port 'to-zone 'to-port) and (stage-disconnect! EPOCH 'route). Owner takeover, lock or expiry bumps the epoch and fences you. (stage-ask! 'id \"question\" '(\"yes\" \"no\")) opens an owner decision; read it with (stage-decision 'id). In the isolated workspace stage writes are queued and applied by the host after evaluation, so read results in the next call; errors are appended to output. (stage-emit! 'zone 'port VALUE [EXPECTED-REVISION]) drives linked views from code: it emits VALUE on that zone's output port as the zone's writer, needing no driving lease. Delivery is one hop and atomic: each route from that output updates its target input in one transaction and the target's outputs are never emitted, so links do not cascade and cycles are harmless. A value that fails on any active route refuses the whole emission and names the route. Pass EXPECTED-REVISION (the zone's revision from look) to refuse a stale emission. A table's selection reaches an inspector as table.row -> inspector.value, a record of the row. Routes whose field schemas no longer match stay visible but inactive with a reason and reactivate when compatible. Several routes may feed one input: the latest delivery replaces the previous provider, and disconnecting or invalidating a route clears only the values it provided. Publishing a zone clears its routed inputs so new content wins until the next delivery. Concurrent writers are last-write-wins in host order, so a routed display value that you publish repeatedly is replaced by the next delivery. Republishing a table keeps its selection and derived row on the row with the same key, re-delivering the row to routed inputs; the key is an optional column named in {columns, rows, key} data (vectors), else the first column when its values are unique. When that row is gone or no key identifies rows, the selection and derived row clear, and clears are absence, never null. (stage-patch-rows! 'id #:upserts '((\"a\" 1)) #:deletes '(\"b\")) changes keyed rows in place. So publish receiving zones before the source table. Live panels: (stage-follow! 'id 'table 'saved-name) keeps zone id published from saved value saved-name, so any later (saved-set! 'saved-name ...) by anyone, including an anonymous `weft workspace-eval` run from a host timer, republishes it under your authority in the same evaluation; (stage-unfollow! 'id) ends it. The sandbox has no clock-driven refresh, so the host's scheduler supplies time. (whoami) reports whether this connection is a verified participant and why not; check it before writing, and use the weft-workspace server, not the plugin_mcp copy, in hosted sessions. A graph takes {nodes: [{id, label?}], edges: [{from, to, label?}]} with at most 64 nodes and 128 edges; the viewer chooses layout: (stage-publish! 'deps 'graph '((nodes ((id . \"app\")) ((id . \"db\"))) (edges ((from . \"app\") (to . \"db\"))))). Emit a current node id string on selection; graph.node carries {id, label, in_degree, out_degree} to an inspector or compatible form. Content changes clear graph selection and its delivered node record; identical content preserves them. Stage input, answers and render reports are owner-only.")
       (evaluate . "Definitions survive calls. Exceptions preserve earlier effects; there is no rollback. Use workspace-state to detect a generation change. Both workspaces bind the pure srfi-1 list procedures (fold, any, every, filter-map, delete-duplicates and friends); trusted also imports srfi-11, srfi-26, match and receive. Isolated sandbox additions: set! assigns local bindings only (let, named let, do, lambda parameters, internal define), so share mutable state through a (make-variable v) cell or saved-set!; (random N) and (seed->random-state SEED) give a private stream, with (random N STATE) reproducible; (current-time) is epoch seconds and (current-time-ms) epoch milliseconds, read-only; exact, inexact, vector-map, vector-for-each, let-values, receive, gmtime and strftime are bound. An unbound variable error lists every unbound name in the remaining source, even in untaken branches, with spelling suggestions.")
@@ -405,16 +410,18 @@
           (recovery . "The workspace broker saves explicit definitions, values and zones. Ordinary definitions last until worker restart. Approvals are single-use; interrupted effects are never automatically replayed."))
         '((authority . "Trusted local-user REPL. It is not protected by the isolated workspace's approval gate.")
           (tools . "(tool-define! 'name \"description\" procedure #:properties '((arg (type . \"string\") (description . \"...\"))) #:required '(arg)) exposes PROCEDURE as a typed MCP tool beside evaluate. Types: string, integer, number, boolean, array and object; a string may add (enum . #(\"a\" \"b\")), an array needs (items TYPE...), an object takes (properties (field TYPE...) ...) and (required . #(\"field\")). An array arrives as a vector, an object as an alist with string keys. Arguments pass positionally in property order; trailing absent ones are dropped. tool-list and tool-remove! inspect and remove; tool-call invokes one as MCP would. Tools are not snapshotted: define them from the initializer.")
-          (jobs . "job-start takes argv with optional cwd, stdin and output-limit. job-status/job-list inspect; job-wait waits up to 10 seconds; job-cancel stops; job-forget removes completed jobs.")
-          (sessions . "(session-list #:status 'active #:fields '(id cwd request)) returns sessions and warnings. Optional #:provider selects claude, codex or process. (session-ref ID #:fields '(status request reply association)) returns session and warnings. (session-changes [CURSOR] #:fields '(id status request)) returns changed, removed, cursor and warnings; reuse the same options, omit an expired cursor for a fresh baseline. Cursors retain 32 snapshots per workspace and expire on restart. Metadata-only fields skip transcripts; transcript reads are incremental and bounded. Status is native metadata, excerpts are not task summaries; association is turn, sequence, pending, unpaired or unknown. Failed providers never imply removals. These trusted read-only functions never start turns. Fields tty and pid locate a session's terminal; delivery says how Weft reaches it; hosted sessions use weft-session-send even without a native control socket. (commit-owner REPO REV) names the session that made a commit. A Codex terminal started with `codex resume ID` reports thread; other process identities are unresolved and may overlap native threads. agent-list separately lists Weft registrations.")
-          (agents . "agent-list discovers registered names. Use session-list for native sessions outside Weft. agent-register! takes a name, codex/claude provider and optional cwd. agent-send! starts or queues a FUTURE turn, not an in-turn message: use message-post! for routine peer communication. A queued prompt can become stale; check the latest inbox before acting. turn-list and turn-status inspect completion; turn-cancel! cancels.")
+          (tasks . "Longer work runs on its own thread, without a limit. `weft run 'CODE'` as a background shell command exits with the result, which wakes you. (background EXPR) returns a task ID for task-status, task-cancel and `weft wait --task ID`. Wrap a read and its dependent write in (on-evaluator (lambda () ...)).")
+          (definitions . "Define a function, use it, then save it: (definition-source 'name) returns its text.")
+          (jobs . "job-start takes argv with optional cwd, stdin and output-limit. job-status/job-list inspect; job-wait waits, 1 second unless told otherwise; job-cancel stops; job-forget removes completed jobs.")
+          (sessions . "(session-list #:status 'active #:fields '(id cwd request)) returns sessions and warnings. Optional #:provider selects claude, codex or process. (session-ref ID #:fields '(status request reply association)) returns session and warnings. (session-changes [CURSOR] #:fields '(id status request)) returns changed, removed, cursor and warnings; reuse the same options, omit an expired cursor for a fresh baseline. Cursors retain 32 snapshots per workspace and expire on restart. Status is native metadata, excerpts are not task summaries; association is turn, sequence, pending, unpaired or unknown. Failed providers never imply removals. Fields tty and pid locate a session's terminal; delivery says how Weft reaches it; hosted sessions use weft-session-send even without a native control socket. (commit-owner REPO REV) names the session that made a commit. A Codex terminal started with `codex resume ID` reports thread; other process identities are unresolved and may overlap native threads. agent-list separately lists Weft registrations.")
+          (agents . "agent-list discovers registered names. Use session-list for native sessions outside Weft. agent-register! takes a name, codex/claude provider and optional cwd. agent-send! starts or queues a FUTURE turn, not an in-turn message: use message-post! for routine peer communication. turn-list and turn-status inspect completion; turn-cancel! cancels.")
           (watch . "(watch! 'me '(session \"codex:ID\")) subscribes to a peer; targets are (session ID), (provider codex|claude), (agent NAME) and (topic SYM). Stop-hook completions, agent turns and event-emit! add notices read with (notice-inbox 'me CURSOR). To be woken, run `weft wait me CURSOR` as a background shell command outside evaluate; it exits with JSON when a notice arrives. `weft wait --workspace me CURSOR` waits on the isolated message-inbox. Codex cannot wait in the background: add #:deliver \"codex:THREAD-ID\" to watch! and each notice queues a prompt on that thread (at most one per minute; a pushed session's reply is not pushed onward). unwatch!, watch-list and delivery-list inspect and manage subscriptions.")
           (emacs . "(emacs-eval ELISP #:timeout 5 #:purpose \"why\") is the one serialized path into Emacs; quote literals with elisp-string. (emacs-status) reports reachability, the last error and unsaved buffers; changes emit (topic emacs-reachable|emacs-unreachable). Shells use `weft emacs-eval FORM`, never emacsclient.")
           (claims . "Before editing shared files, claim them so others' edits are refused: (claim! \"codex:THREAD-ID\" '(\"/abs/dir\")) — holders must be active broker-hosted sessions (Emacs agents register automatically; native sessions are discovery-only). When handing work to a hosted peer, claim its paths for it. (claim-check SESSION PATH) returns the other holder or #f; claim-release! and claim-list manage claims. Claims end with the owning turn; #:sticky #t ones end 15 minutes after the session detaches. Unverified legacy claims show as quarantine while their holder is attached. Releases emit (topic resource-released): watch! it and run `weft wait` to be woken. Harness PreToolUse hooks (`weft claim-hook`) enforce claims; shell writes bypass them.")
           (events . "event-on! registers a named topic/command hook; event-emit! queues payloads; event-hooks and event-off! inspect and remove hooks. Commands resolve when invoked.")
-          (owner . "owner-post! adds an attributed inbox message; owner-messages reads it. owner-notify! configures a delivery callback. Callback success does not prove visible delivery.")
-          (commands . "command-register!, command-list, command-remove! and command-invoke expose live commands. orchestration-state summarizes queues. Save the procedure expression explicitly for restart recovery.")
-          (recovery . "WEFT_STATE_FILE selects a private embedded Turso database. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed. Queued wake-ups survive restart; interrupted sends are reported as uncertain.")))))
+          (owner . "owner-post! adds an attributed inbox message; owner-messages reads it. owner-notify! configures a delivery callback.")
+          (commands . "command-register!, command-list, command-remove! and command-invoke expose live commands. Save the procedure expression explicitly for restart recovery.")
+          (recovery . "WEFT_STATE_FILE selects a private embedded Turso database. Explicit definitions, zones, advice, hooks, sessions and inbox survive restart. Pending turns become interrupted; jobs and queued events are not replayed.")))))
 
 (define (install-emacs-bindings! module)
   (for-each (lambda (name procedure) (module-define! module name procedure))
@@ -796,6 +803,88 @@
     (bind 'job-cancel (lambda (id) (job-cancel manager id)))
     (bind 'job-forget (lambda (id) (job-forget manager id)))))
 
+;; Tasks call these on their own thread: they lock their own state, only read, or run caller code that may be slow.
+(define any-thread-bindings
+  '(job-start job-list job-status job-wait job-cancel job-forget
+    workspace-help command-invoke tool-call elisp-string emacs-eval emacs-status))
+
+(define task-text-limit 65536)
+
+;; Guile does not lock module tables: a lookup on a task's thread can miss a name while the table grows.
+;; Room for this many names keeps the shared table from growing.
+(define workspace-names 4096)
+
+(define (local-bindings module)
+  (let ((bindings (make-hash-table 1024)))
+    (module-for-each (lambda (name variable) (hashq-set! bindings name variable)) module)
+    bindings))
+
+(define (make-task-module workspace)
+  "Return a module holding the workspace's bindings, for a task to define names in, and a procedure that
+shares the names defined there since. Call this one on the evaluator."
+  (let* ((shared (workspace-module workspace))
+         (known (local-bindings shared))
+         (module (make-module workspace-names)))
+    (for-each (lambda (interface) (module-use! module interface)) (reverse (module-uses shared)))
+    (hash-for-each (lambda (name variable) (module-add! module name variable)) known)
+    (values module
+            (lambda ()
+              (let ((new (filter (lambda (entry) (not (hashq-ref known (car entry))))
+                                 (module-map cons module))))
+                (unless (null? new)
+                  (on-evaluator (workspace-tasks workspace)
+                    (lambda ()
+                      (for-each (match-lambda
+                                  ((name . variable)
+                                   (hashq-set! known name variable)
+                                   (module-add! shared name variable)))
+                                new)))))))))
+
+(define (install-task-bindings! workspace)
+  "Bind background evaluation, and make every other binding so far run on the evaluator when a task calls it."
+  (let ((module (workspace-module workspace))
+        (tasks (workspace-tasks workspace)))
+    (define (bind name procedure) (module-define! module name procedure))
+    (for-each
+      (match-lambda
+        ((name . procedure)
+         (let ((hop (lambda args (on-evaluator tasks (lambda () (apply procedure args))))))
+           (match (procedure-minimum-arity procedure)
+             ((required optional rest?) (set-procedure-minimum-arity! hop required optional rest?))
+             (_ #f))
+           (bind name hop))))
+      (filter (lambda (entry) (and (procedure? (cdr entry)) (not (memq (car entry) any-thread-bindings))))
+              (module-map (lambda (name variable) (cons name (variable-ref variable))) module)))
+    (bind 'on-evaluator (lambda (thunk) (on-evaluator tasks thunk)))
+    (bind 'task-start
+      (lambda* (work #:key label)
+        (unless (or (procedure? work) (string? work)) (error "Expected a procedure or Scheme source text"))
+        (let-values (((task-module share-names!) (on-evaluator tasks (lambda () (make-task-module workspace))))
+                     ((output output-text output-truncated?) (bounded-output task-text-limit))
+                     ((result-port result-text result-truncated?) (bounded-output task-text-limit)))
+          (setvbuf output 'line)
+          (task-start tasks
+                      (let ((text (if label (if (string? label) label (object->string label))
+                                      (if (string? work) work (object->string work)))))
+                        (string-take text (min 200 (string-length text))))
+                      (lambda ()
+                        (let ((state (run-task workspace work output result-port task-module share-names!)))
+                          (force-output output)
+                          (force-output result-port)
+                          (values (if (eq? state 'ok) 'ok 'error)
+                                  (if (eq? state 'stack-limit) "Recursion went too deep"
+                                      (string-append (result-text) (if (result-truncated?) " [truncated]" ""))))))
+                      (lambda () (string-append (output-text) (if (output-truncated?) "\n[truncated]" "")))))))
+    (eval '(define-syntax-rule (background form ...)
+             (task-start (lambda () form ...) #:label '(form ...)))
+          module)
+    (bind 'task-list (lambda () (task-list tasks)))
+    (bind 'task-status (lambda (id) (task-status tasks id)))
+    (bind 'task-cancel (lambda (id) (task-cancel tasks id)))
+    (bind 'task-forget (lambda (id) (task-forget tasks id)))
+    (bind 'definition-source
+      (lambda (name) (on-evaluator tasks (lambda () (hashq-ref (workspace-sources workspace) name)))))))
+
 (define (install-effect-bindings! workspace)
   "Bind the isolated effect API; reinstalled before every evaluation so a peer's redefinition cannot intercept it."
   (let ((module (workspace-module workspace)))
@@ -849,7 +938,9 @@
   "Create a trusted, process-local Scheme workspace."
   (letrec* ((name (list 'workspace (gensym "session-")))
          (module (if isolated? (make-sandbox-module (append all-pure-and-impure-bindings sandbox-extra-bindings))
-                     (resolve-module name)))
+                     (let ((module (resolve-module name)))
+                       (set-module-obarray! module (make-hash-table workspace-names))
+                       module)))
          (generation (format #f "~a-~a" (getpid) (gettimeofday)))
          (manager (make-job-manager))
          (orchestration (make-orchestration manager module #:checkpoint (lambda () (checkpoint! workspace))))
@@ -859,7 +950,9 @@
          (ns (and isolated? (make-namespaces module)))
          (workspace (%make-workspace module generation manager orchestration
                                      state-file '() (make-advice) '() #f isolated? '()
-                                     external-persistence? stage #f '() #f #f #f ns #f recovery-marker)))
+                                     external-persistence? stage #f '() #f #f #f ns #f recovery-marker
+                                     (and (not isolated?) (make-task-manager))
+                                     (and (not isolated?) (make-hash-table)))))
     (if isolated?
         (begin (set-module-name! module name) (module-define-submodule! (resolve-module '(workspace))
                                                                      (cadr name) module))
@@ -883,7 +976,8 @@
         (begin
           (install-session-bindings! module)
           (install-orchestration-bindings! orchestration)
-          (install-emacs-bindings! module)))
+          (install-emacs-bindings! module)
+          (install-task-bindings! workspace)))
     (let ((guide (make-guide module)))
       (module-define! module 'workspace-functions
         (lambda* (#:key prefix after limit) (copy-data (guide-functions guide #:prefix prefix #:after after #:limit limit))))
@@ -919,6 +1013,7 @@
 
 (define (workspace-close workspace)
   "Stop managed jobs and release their resources."
+  (when (workspace-tasks workspace) (tasks-close (workspace-tasks workspace)))
   (checkpoint! workspace)
   (when (workspace-stage workspace) (stage-store-close! (workspace-stage workspace)))
   (orchestration-close! (workspace-orchestration workspace))
@@ -969,13 +1064,52 @@
           (lambda (key . args) (disable-tick-advice! workspace (failure-text key args))))
         (orchestrate))
     (when internal (log-tick-failure! internal)))
+  (when (workspace-tasks workspace)
+    (catch #t
+      (lambda ()
+        (tasks-tick! (workspace-tasks workspace)
+          (lambda (seconds thunk)
+            (call-with-deadline seconds
+              (lambda ()
+                (match (call-with-evaluation-limits workspace
+                         (lambda () (call-with-values thunk (lambda results (cons 'values results)))))
+                  (('values . results) results)
+                  (limit (error "Evaluator call stopped" limit))))
+              (lambda () (error "Evaluator call exceeded its time limit" seconds))))
+          (lambda (id state label)
+            ((module-ref (workspace-module workspace) 'event-emit!) 'task-finished
+             `((id . ,id) (state . ,state) (label . ,label))))))
+      (lambda (key . args) (log-tick-failure! (failure-text key args)))))
   (checkpoint! workspace))
 
+(define (defined-name form)
+  "The name a top-level definition FORM binds, or #f."
+  (match form
+    (((or 'define 'define* 'define-syntax 'define-syntax-rule 'define-public) target . _)
+     (let loop ((target target)) (if (pair? target) (loop (car target)) (and (symbol? target) target))))
+    (_ #f)))
+
+(define (source-recorder workspace code)
+  "A procedure taking FORM and the port position after it, which keeps the text of definitions in CODE."
+  (let ((bytes (string->utf8 code)) (start 0))
+    (lambda (form end)
+      (let ((name (defined-name form)) (from start))
+        (set! start end)
+        (when name
+          (let ((text (make-bytevector (- end from))))
+            (bytevector-copy! bytes from text 0 (- end from))
+            (on-evaluator (workspace-tasks workspace)
+              (lambda () (hashq-set! (workspace-sources workspace) name (string-trim-both (utf8->string text)))))))))))
+
 (define (evaluate-source workspace code result-port)
+  (evaluate-in (workspace-eval-module workspace) (const #t) workspace code result-port))
+
+(define (evaluate-in module after-form workspace code result-port)
+  "Evaluate CODE in MODULE, calling AFTER-FORM after each top-level form."
   ;; Interpret rather than compile: each Guile compile registers a GC root set
   ;; that is never freed, and libgc aborts the daemon after about 1750 of them.
-  (let ((module (workspace-eval-module workspace))
-        (port (open-input-string code))
+  (let ((port (open-input-string code))
+        (record! (if (workspace-sources workspace) (source-recorder workspace code) (const #t)))
         (seen '()))
     (with-exception-handler
       (lambda (exception)
@@ -996,11 +1130,36 @@
                         (apply values results)
                         (begin
                           (set! seen (cons form seen))
-                          (loop (call-with-values (lambda () (eval form module)) list)))))))))
-          (lambda results
-            (write (if (= 1 (length results)) (car results) results) result-port)
-            'ok)))
+                          (let* ((end (ftell port))
+                                 (results (call-with-values (lambda () (eval form module)) list)))
+                            (record! form end)
+                            (after-form)
+                            (loop results)))))))))
+          (lambda results (write-results results result-port))))
       #:unwind? #t)))
+
+(define (write-results results port)
+  (write (if (= 1 (length results)) (car results) results) port)
+  'ok)
+
+(define (run-task workspace work output result-port module share-names!)
+  "Evaluate WORK, a procedure or source text, on a task's thread and return its status."
+  (parameterize ((current-output-port output)
+                 (current-error-port output)
+                 (current-warning-port output)
+                 (current-input-port (open-input-string "")))
+    (call-with-evaluation-limits workspace
+      (lambda ()
+        (if (string? work)
+            (evaluate-in module share-names! workspace work result-port)
+            (with-exception-handler
+              (lambda (exception) (write exception result-port) 'error)
+              (lambda ()
+                (save-module-excursion
+                  (lambda ()
+                    (set-current-module module)
+                    (write-results (call-with-values work list) result-port))))
+              #:unwind? #t))))))
 
 (define trusted-stack-words 134217728)
 
@@ -1072,6 +1231,10 @@
                         (set-ns-withdrawn! ns (cons name (delete name (ns-withdrawn ns))))))
                     (ns-published ns))
           (set-ns-published! ns '())))
+      (when (and (eq? status 'timeout) (not (workspace-isolated? workspace)))
+        (format result-port "Stopped after ~a seconds; earlier effects remain. For longer work, run `weft run 'CODE'` as a background shell command, or (background EXPR)."
+                seconds)
+        (force-output result-port))
       (checkpoint! workspace)
       `((generation . ,(workspace-generation workspace))
         (status . ,status)

@@ -118,6 +118,45 @@
 (test-assert "the disabled advice notice names the time limit"
   (string-contains (value "(assq-ref (car (last-pair (owner-messages))) 'text)") "exceeded its time limit"))
 (define other (make-workspace))
+(define (finished id)
+  (let loop ((tries 500))
+    (workspace-tick! workspace)
+    (let ((task (value (format #f "(task-status ~a)" id))))
+      (if (and (eq? 'running (assq-ref task 'state)) (positive? tries))
+          (begin (usleep 10000) (loop (- tries 1)))
+          task))))
+(define (outcome id) (let ((task (finished id))) (map (lambda (key) (assq-ref task key)) '(state value output))))
+(test-equal "a task keeps its definitions, value and output, and calls the API from its own thread"
+  '((ok "(3 task)" "working\n") 3 task)
+  (let ((result (outcome (value "(task-start \"(display \\\"working\\\\n\\\") (define from-task 3) (saved-set! 'from 'task) (list from-task (saved-ref 'from))\")"))))
+    (list result (value "from-task") (value "(saved-ref 'from)"))))
+(test-equal "background closes over local values" '(ok "42" "")
+  (outcome (value "(let ((x 41)) (background (+ x 1)))")))
+(test-equal "a failing task reports its error" 'error (car (outcome (value "(background (error \"no\"))"))))
+(let ((id (value "(watch! 'me '(topic task-finished)) (background (sleep 60))")))
+  (evaluate (format #f "(task-cancel ~a)" id))
+  (workspace-tick! workspace)
+  (test-equal "a cancelled task ends and wakes its watchers" '(cancelled #t)
+    (list (car (outcome id)) (value "(pair? (notice-inbox 'me))"))))
+(let ((id (value "(background (let loop ((n 0)) (when (< n 500) (saved-ref 'from) (loop (+ n 1)))) 'done)")))
+  (usleep 50000)
+  (test-assert "a task's calls do not wait a tick each"
+    (let loop ((ticks 0))
+      (workspace-tick! workspace)
+      (cond ((not (eq? 'running (value (format #f "(assq-ref (task-status ~a) 'state)" id)))) #t)
+            ((> ticks 100) #f)
+            (else (usleep 1000) (loop (+ ticks 1)))))))
+(let ((id (value "(background (saved-set! 'late #t))")))
+  (usleep 50000)
+  (evaluate (format #f "(task-cancel ~a)" id))
+  (usleep 50000)
+  (workspace-tick! workspace)
+  (test-equal "a cancelled task's queued call does not run" #f (value "(saved-ref 'late)")))
+(test-equal "the source of the last definition is kept with its comments"
+  ";; naïve\n(define (twice x)\n  (* 2 x))"
+  (value "(define (twice x) x) 1\n;; naïve\n(define (twice x)\n  (* 2 x))\n(definition-source 'twice)"))
+(test-assert "a timeout says how to run longer work"
+  (string-contains (assq-ref (evaluate "(sleep 5)" 0.05) 'value) "weft run"))
 (test-equal "legacy constructor creates isolated workspace" 'error
             (assq-ref (workspace-evaluate other "saved") 'status))
 (test-assert "initialization errors propagate"

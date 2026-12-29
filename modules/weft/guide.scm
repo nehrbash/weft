@@ -56,7 +56,19 @@
     (job-list "(job-list)" "List jobs.")
     (job-start "(job-start ARGV #:key cwd stdin output-limit)" "Start a process from the ARGV list.")
     (job-status "(job-status ID)" "Inspect job ID.")
-    (job-wait "(job-wait ID [SECONDS])" "Wait for job ID, for 1 second by default and at most 10 seconds.")
+    (job-wait "(job-wait ID [SECONDS])" "Wait for job ID, for 1 second by default.")
+    (background "(background EXPR ...)"
+     "Run EXPR on its own thread with no time limit and return a task ID at once. See (workspace-help 'tasks).")
+    (definition-source "(definition-source NAME)"
+     "The text of the last top-level definition of NAME evaluated since Weft started, with the comments above it, or #f.")
+    (on-evaluator "(on-evaluator THUNK)"
+     "From a task, call THUNK between evaluations, so a read and a write of shared state cannot interleave with another session.")
+    (task-cancel "(task-cancel ID)" "Stop task ID. A subprocess it is waiting for ends first.")
+    (task-forget "(task-forget ID)" "Remove finished task ID.")
+    (task-list "(task-list)" "Every retained task's ID, state, age and label, newest first.")
+    (task-start "(task-start THUNK-OR-SOURCE #:key label)"
+     "Run a procedure, or Scheme source text whose definitions persist, on its own thread and return a task ID.")
+    (task-status "(task-status ID)" "Task ID's state, value and printed output so far.")
     (message-inbox "(message-inbox RECIPIENT [AFTER])"
      "Return (id sender text) entries for RECIPIENT after cursor AFTER. Read once and return; wait outside evaluate.")
     (message-post! "(message-post! FROM TO TEXT)"

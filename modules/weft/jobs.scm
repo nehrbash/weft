@@ -10,8 +10,9 @@
              job-cancel job-forget jobs-close))
 
 (define-record-type <manager>
-  (%make-manager next jobs closed?)
+  (%make-manager mutex next jobs closed?)
   manager?
+  (mutex manager-mutex)
   (next manager-next set-manager-next!)
   (jobs manager-jobs set-manager-jobs!)
   (closed? manager-closed? set-manager-closed!))
@@ -34,7 +35,7 @@
 
 (define (make-job-manager)
   "Create process-local subprocess storage; call jobs-close before exit."
-  (%make-manager 1 '() #f))
+  (%make-manager (make-mutex) 1 '() #f))
 
 ;; Linux siginfo_t is 128 bytes; si_signo is its first int on all Linux ABIs.
 (define waitid
@@ -222,7 +223,10 @@
                                      (equal? 0 (get-u8 (car stdout)))))))))
                     (error "Job launcher failed to establish its process group"))
                   (set! owned-group? #t)
-                  (let* ((id (manager-next manager))
+                  (let* ((id (with-mutex (manager-mutex manager)
+                               (let ((id (manager-next manager)))
+                                 (set-manager-next! manager (+ id 1))
+                                 id)))
                           (new-job (make-job id (map string-copy argv) pid (make-mutex)
                                      'running (make-bytevector 0)
                                      (make-bytevector 0) output-limit #f #f #f #f)))
@@ -231,8 +235,9 @@
                       (call-with-new-thread
                         (lambda ()
                           (supervise job (car stdout) (car stderr)))))
-                    (set-manager-next! manager (+ id 1))
-                    (set-manager-jobs! manager (acons id job (manager-jobs manager)))
+                    (with-mutex (manager-mutex manager)
+                      (when (manager-closed? manager) (error "Job manager is closed"))
+                      (set-manager-jobs! manager (acons id job (manager-jobs manager))))
                     (set! committed? #t)
                     (job-status manager id)))))
           (lambda ()
@@ -273,9 +278,9 @@
     (reverse (manager-jobs manager))))
 
 (define* (job-wait manager id #:optional (seconds 1))
-  "Wait at most SECONDS (0 through 10); a timeout leaves the job running."
-  (unless (and (real? seconds) (<= 0 seconds 10))
-    (error "Wait seconds must be between 0 and 10"))
+  "Wait at most SECONDS; a timeout leaves the job running."
+  (unless (and (real? seconds) (<= 0 seconds))
+    (error "Wait seconds must not be negative"))
   (let* ((job (lookup manager id))
           (deadline (+ (get-internal-real-time)
                       (* seconds internal-time-units-per-second))))
@@ -299,12 +304,14 @@
   (let ((job (lookup manager id)))
     (unless (job-exit-status job) (error "Cannot forget a running job" id))
     (join-thread (job-thread job))
-    (set-manager-jobs! manager (alist-delete id (manager-jobs manager) eqv?))
+    (with-mutex (manager-mutex manager)
+      (set-manager-jobs! manager (alist-delete id (manager-jobs manager) eqv?)))
     #t))
 
 (define (jobs-close manager)
   "Cancel subprocess groups and reap them before releasing the manager."
-  (set-manager-closed! manager #t)
+  (with-mutex (manager-mutex manager)
+    (set-manager-closed! manager #t))
   (for-each (lambda (entry) (job-cancel manager (car entry)))
     (manager-jobs manager))
   (for-each (lambda (entry) (join-thread (job-thread (cdr entry))))

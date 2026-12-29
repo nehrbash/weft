@@ -125,7 +125,6 @@
   (field (job-wait manager long 0.02) 'state))
 (test-error "cannot forget running job" #t (job-forget manager long))
 (test-error "negative wait" #t (job-wait manager long -1))
-(test-error "excessive wait" #t (job-wait manager long 11))
 (define cancelled (job-cancel manager long))
 (test-equal "cancel state" 'cancelled (field cancelled 'state))
 (test-equal "cancel signal" SIGKILL (field cancelled 'signal))

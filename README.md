@@ -196,7 +196,7 @@ it as `#:inspector`. Normal workspace calls share a private inspector automatica
 ```
 
 Jobs take argv without shell expansion and report bounded stdout/stderr tails.
-`job-wait` waits at most 10 seconds; an expired wait leaves the job alive.
+An expired `job-wait` leaves the job alive.
 `job-forget` accepts terminal jobs. Jobs require Linux. Cancellation kills the
 managed process group and reaps its direct child. Descendants that escape the
 group and abrupt host termination are outside that cleanup guarantee.
@@ -278,7 +278,10 @@ workspace module at creation. `(weft runtime)` exports `make-workspace`,
 an externally owned `#:evaluate` callback taking code and seconds.
 
 MCP 2025-11-25 accepts `code` and optional `seconds`, defaulting to 30 and limited
-to 50. Output is bounded. Evaluation deadlines are cooperative and do not roll
+to 50, because one evaluator serves every session. Longer work is a task: the same
+Scheme on its own thread, without a limit. `weft run CODE` starts one and exits with
+its result; `(background EXPR)` returns its ID, for `task-status`, `task-cancel` and
+`weft wait --task ID`. Output is bounded. Evaluation deadlines are cooperative and do not roll
 back effects or cancel jobs. The maintenance REPL has local-user authority;
 the isolated workspace below is a separate endpoint. Neither protects against a
 host process already running with the owner's account privileges.

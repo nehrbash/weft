@@ -290,6 +290,62 @@ when the daemon cannot answer."
          (cons (car field) (if (symbol? (cdr field)) (symbol->string (cdr field)) (cdr field))))
        entry))
 
+(define (evaluate-now path code)
+  "CODE's reply from the daemon at PATH, or #f while it restarts; a failed evaluation is an error."
+  (let ((reply (catch #t
+                 (lambda () (remote-evaluate path code))
+                 (lambda (key . args)
+                   (and (not (or (eq? key 'system-error)
+                                 (string-contains (object->string args) "Workspace closed without a response")))
+                        (apply throw key args))))))
+    (when (and reply (not (eq? 'ok (assq-ref reply 'status))))
+      (error "Workspace query failed" (assq-ref reply 'value)))
+    reply))
+
+(define (reply-value reply)
+  (call-with-input-string (assq-ref reply 'value) read))
+
+(define (follow-task id)
+  "Wait for task ID, print its output and value, and return an exit code."
+  (define path (default-socket-path))
+  (define (ask code)
+    (match (evaluate-now path (object->string `(and (assv ,id (map (lambda (task) (cons (assq-ref task 'id) #t)) (task-list))) ,code)))
+      (#f 'restarting)
+      (reply (reply-value reply))))
+  ;; One reply carries at most 16000 printed characters.
+  (define (print-field field)
+    (let loop ((start 0))
+      (match (ask `(let ((text (or (assq-ref (task-status ,id) ',field) "")))
+                     (substring text (min ,start (string-length text))
+                                (min ,(+ start 4000) (string-length text)))))
+        ((? string? part)
+         (display part)
+         (when (= 4000 (string-length part)) (loop (+ start 4000))))
+        (_ (error "Weft stopped before the result was read")))))
+  (let loop ()
+    (match (ask `(assq-ref (task-status ,id) 'state))
+      ((or 'restarting 'running) (sleep 1) (loop))
+      (#f (format (current-error-port) "Task ~a is gone: Weft restarted, or it was forgotten.~%" id) 1)
+      (state
+       (print-field 'output)
+       (format #t "~&~a: " state)
+       (print-field 'value)
+       (newline)
+       (if (eq? state 'ok) 0 1)))))
+
+(define (run-command code)
+  "Run CODE as a background task of the shared workspace, cancel it if this command is stopped, and return once it ends."
+  (let* ((path (default-socket-path))
+         (id (reply-value (or (evaluate-now path (object->string `(task-start ,code)))
+                              (error "Weft is not running")))))
+    (for-each (lambda (signal)
+                (sigaction signal
+                  (lambda (_)
+                    (false-if-exception (evaluate-now path (object->string `(task-cancel ,id))))
+                    (primitive-exit 130))))
+              (list SIGINT SIGTERM SIGHUP))
+    (format (current-error-port) "Task ~a~%" id)
+    (follow-task id)))
 (define (wait-command args)
   "Print the first notices or isolated messages for NAME after a cursor; exit 3 on timeout."
   (let* ((workspace? (and (pair? args) (equal? (car args) "--workspace")))
@@ -305,19 +361,7 @@ when the daemon cannot answer."
                                         `(notice-inbox ',recipient ,after))))
               (deadline (+ (current-time) seconds)))
          (define (entries)
-           (catch #t
-             (lambda ()
-               (let ((reply (remote-evaluate path code)))
-                 (if (eq? 'ok (assq-ref reply 'status))
-                     (call-with-input-string (assq-ref reply 'value) read)
-                     (error "Wait query failed" (assq-ref reply 'value)))))
-             ;; Keep waiting while the daemon restarts; a bad query still fails.
-             (lambda (key . args)
-               (if (or (eq? key 'system-error)
-                       (string-contains (call-with-output-string (lambda (port) (write args port)))
-                                        "Workspace closed without a response"))
-                   '()
-                   (apply throw key args)))))
+           (or (and=> (evaluate-now path code) reply-value) '()))
          (define (report found)
            (let ((found (if workspace?
                             (map (match-lambda ((id from text) `((id . ,id) (from . ,from) (text . ,text))))
@@ -374,7 +418,8 @@ when the daemon cannot answer."
     ("workspace-daemon" . "weft workspace-daemon")
     ("connect-workspace" . "weft connect-workspace")
     ("workspace-eval" . "weft workspace-eval CODE")
-    ("wait" . "weft wait [--workspace] NAME [CURSOR [SECONDS]]")
+    ("run" . "weft run CODE")
+    ("wait" . "weft wait [--workspace] NAME [CURSOR [SECONDS]] | weft wait --task ID")
     ("claim" . "weft claim HOLDER PATH...")
     ("release" . "weft release HOLDER [PATH...]")
     ("claim-check" . "weft claim-check SESSION|--self PATH...")
@@ -451,6 +496,8 @@ when the daemon cannot answer."
     (("owner" "inspect") (owner 'inspect '()))
     (("owner" "view") (owner-view))
     (("notify-hook" provider) (notify-hook provider))
+    (("run" code) (run-command code))
+    (("wait" "--task" (= string->number (? exact-integer? id))) (follow-task id))
     (("wait" . rest) (wait-command rest))
     (("claim-hook" provider)
      ;; A broken hook must never block an agent's edit.
@@ -520,6 +567,6 @@ when the daemon cannot answer."
     (("emacs-eval" form) (emacs-eval-command form #f))
     (("eval" code) (evaluate (default-socket-path) code))
     (("eval" path code) (evaluate path code))
-    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | emacs-eval [--timeout SECONDS] FORM | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION|--self PATH... | claim-hook PROVIDER | git-hook pre-commit/post-commit | commit-owner REPO REV... | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
+    (_ (display "Usage: weft [standalone | daemon [SOCKET [STATE]] | connect [SOCKET] | eval [SOCKET] CODE | emacs-eval [--timeout SECONDS] FORM | agent profile/peer/profiles/list/import/request ... | acp [--observe] PROFILE | agent-bridge | stage-bridge | stage-connect [HOST] | workspace-daemon | connect-workspace | workspace-eval CODE | run CODE | wait [--workspace] NAME [CURSOR [SECONDS]] | wait --task ID | claim HOLDER PATH... | release HOLDER [PATH...] | claim-check SESSION|--self PATH... | claim-hook PROVIDER | git-hook pre-commit/post-commit | commit-owner REPO REV... | owner inspect | owner approve/reject [--generation GENERATION] ID EXPECTED | owner archive ID]\n"
                 (current-error-port))
        2)))
