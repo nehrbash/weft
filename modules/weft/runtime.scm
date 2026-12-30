@@ -1101,6 +1101,14 @@ shares the names defined there since. Call this one on the evaluator."
             (on-evaluator (workspace-tasks workspace)
               (lambda () (hashq-set! (workspace-sources workspace) name (string-trim-both (utf8->string text)))))))))))
 
+(define (print-raised object port)
+  (if (exception? object)
+      (let-values (((buffer text truncated?) (bounded-output 16000)))
+        (print-exception buffer #f (exception-kind object) (exception-args object))
+        (force-output buffer)
+        (display (string-trim-right (text)) port))
+      (write object port)))
+
 (define (evaluate-source workspace code result-port)
   (evaluate-in (workspace-eval-module workspace) (const #t) workspace code result-port))
 
@@ -1116,7 +1124,7 @@ shares the names defined there since. Call this one on the evaluator."
         (let ((report (and (pair? seen)
                            (unbound-report exception (reverse seen) port module
                                            #:isolated? (workspace-isolated? workspace)))))
-          (if report (display report result-port) (write exception result-port)))
+          (if report (display report result-port) (print-raised exception result-port)))
         'error)
       (lambda ()
         (call-with-values
@@ -1153,7 +1161,7 @@ shares the names defined there since. Call this one on the evaluator."
         (if (string? work)
             (evaluate-in module share-names! workspace work result-port)
             (with-exception-handler
-              (lambda (exception) (write exception result-port) 'error)
+              (lambda (exception) (print-raised exception result-port) 'error)
               (lambda ()
                 (save-module-excursion
                   (lambda ()

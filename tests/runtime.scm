@@ -32,6 +32,8 @@
             (begin (evaluate "(define saved 8)") (value "saved")))
 (test-equal "error returns error status" 'error
             (assq-ref (evaluate "(error \"fixture\")") 'status))
+(test-equal "an error reads as its message" "Bad size: 3"
+            (assq-ref (evaluate "(error \"Bad size:\" 3)") 'value))
 (test-equal "evaluation recovers after error" 8 (value "saved"))
 (test-equal "timeout returns timeout status" 'timeout
             (assq-ref (evaluate "(let loop () (loop))" 0.05) 'status))
