@@ -203,16 +203,18 @@
               (should-not opened)))
         (let ((weft-agent--stopping t)) (kill-buffer buffer))))))
 
-(ert-deftest weft-agent-restore-reopens-only-recently-prompted-tabs ()
+(ert-deftest weft-agent-restore-reopens-every-open-conversation ()
   (weft-agent-test--with-state
-    (let ((weft-agent-restore-limit 2)
+    (let ((sessions '("a" "b" "c" "d" "e" "f"))
           opened)
       (weft-agent--write-records
        (mapcar (lambda (entry)
                  (let ((record (copy-tree (weft-agent-test--record (car entry)))))
                    (setf (alist-get 'used record nil t) (cdr entry))
                    record))
-               '(("newest" . 30) ("oldest" . 10) ("unprompted") ("newer" . 20))))
+               (cons '("unprompted")
+                     (seq-map-indexed (lambda (session index) (cons session (1+ index)))
+                                      sessions))))
       (cl-letf (((symbol-function 'weft-agent--buffers) (lambda () nil))
                 ((symbol-function 'weft-agent-start)
                  (lambda (_target session &rest _)
@@ -220,12 +222,35 @@
                    (error "Peer unavailable"))))
         (weft-agent-restore)
         (weft-agent-save))
-      (should (equal (nreverse opened) '("newest" "newer")))
+      (should (equal (nreverse opened) sessions))
       (setq weft-agent--loaded nil)
       (weft-agent--read)
       (should (equal (mapcar (lambda (record) (alist-get 'session record))
                              weft-agent--records)
-                     '("newest" "newer"))))))
+                     sessions)))))
+
+(ert-deftest weft-agent-loaded-conversation-reopens-unless-dismissed ()
+  (dolist (dismissed '(nil t))
+    (weft-agent-test--with-state
+      (with-temp-buffer
+        (let ((tab (current-buffer)) handlers)
+          (cl-letf (((symbol-function 'weft-agent--buffers) (lambda () (list tab)))
+                    ((symbol-function 'weft-agent--prune-failed-tabs) #'ignore)
+                    ((symbol-function 'agent-shell-subscribe-to)
+                     (lambda (&rest args)
+                       (push (cons (plist-get args :event) (plist-get args :on-event))
+                             handlers))))
+            (setq-local weft-agent--target "redfish/codex"
+                        weft-agent--session "owner/loaded"
+                        weft-agent--directory "/tmp/"
+                        weft-agent--dismissed dismissed)
+            (weft-agent--track tab)
+            (should-not (weft-agent--reopenable weft-agent--records))
+            (funcall (alist-get 'session-restored handlers) nil)
+            (should (eq (not dismissed)
+                        (and (weft-agent--reopenable weft-agent--records) t))))
+          (let ((weft-agent--stopping t))
+            (remove-hook 'kill-buffer-hook #'weft-agent--on-kill t)))))))
 
 (ert-deftest weft-agent-ended-conversations-are-not-reopened ()
   (dolist (ending '(clear dismiss kill))
@@ -265,7 +290,7 @@
                        (should-not (buffer-live-p replacement))))
               (setq weft-agent--loaded nil)
               (weft-agent--read)
-              (should-not (weft-agent--recent weft-agent--records)))
+              (should-not (weft-agent--reopenable weft-agent--records)))
           (let ((weft-agent--stopping t))
             (mapc (lambda (buffer) (when (buffer-live-p buffer) (kill-buffer buffer)))
                   (list tab replacement))))))))

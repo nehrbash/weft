@@ -30,11 +30,6 @@ Existing direct sessions, explicit native resumes, TRAMP directories and
 `agent-shell-command-prefix' launches keep their original transport."
   :type '(repeat symbol))
 
-(defcustom weft-agent-restore-limit 4
-  "Number of most recently prompted tabs reopened at startup, or nil for all.
-The rest leave the saved list; their conversations stay resumable."
-  :type '(choice natnum (const :tag "All" nil)))
-
 (defvar weft-agent--records nil)
 (defvar weft-agent--loaded nil)
 (defvar weft-agent--timer nil)
@@ -46,6 +41,7 @@ The rest leave the saved list; their conversations stay resumable."
 (defvar-local weft-agent--agent nil)
 (defvar-local weft-agent--tracked nil)
 (defvar-local weft-agent--used nil)
+(defvar-local weft-agent--dismissed nil)
 (defvar-local weft-agent--replacement nil)
 (defvar-local weft-agent--origin nil)
 (defvar-local weft-agent--resume nil)
@@ -159,7 +155,7 @@ The rest leave the saved list; their conversations stay resumable."
     (unless weft-agent--tracked
       (setq-local weft-agent--tracked t)
       (add-hook 'kill-buffer-hook #'weft-agent--on-kill nil t)
-      (dolist (event '(init-finished session-title-changed session-restored))
+      (dolist (event '(init-finished session-title-changed))
         (agent-shell-subscribe-to
 		 :shell-buffer buffer :event event
 		 :on-event (lambda (_event) (weft-agent--save-safely))))
@@ -168,8 +164,21 @@ The rest leave the saved list; their conversations stay resumable."
        :on-event (lambda (_event)
                    (with-current-buffer buffer
                      (weft-agent--sync-session)
-                     (setq weft-agent--used (truncate (float-time))))))))
+                     (setq weft-agent--dismissed nil)
+                     (weft-agent--mark-used))))
+      (agent-shell-subscribe-to
+       :shell-buffer buffer :event 'session-restored
+       :on-event (lambda (_event)
+                   (with-current-buffer buffer
+                     (weft-agent--sync-session)
+                     (weft-agent--mark-used)
+                     (weft-agent--save-safely))))))
   (weft-agent--save-safely))
+
+(defun weft-agent--mark-used ()
+  "Record that this tab holds a conversation to reopen, unless dismissed."
+  (unless weft-agent--dismissed
+    (setq weft-agent--used (truncate (float-time)))))
 
 (defun weft-agent--start (original &rest arguments)
   (let ((config (plist-get arguments :config)))
@@ -343,15 +352,10 @@ The rest leave the saved list; their conversations stay resumable."
   (seq-find (lambda (record) (equal (weft-agent--key record) (cons target session)))
             weft-agent--records))
 
-(defun weft-agent--recent (records)
-  "Return the RECORDS worth reopening, in their saved order.
-A tab that was never prompted has no conversation to load."
-  (let* ((used (seq-filter (lambda (record) (alist-get 'used record)) records))
-         (ranked (seq-sort-by (lambda (record) (alist-get 'used record)) #'> used))
-         (kept (if weft-agent-restore-limit
-                   (seq-take ranked weft-agent-restore-limit)
-                 ranked)))
-    (seq-filter (lambda (record) (memq record kept)) used)))
+(defun weft-agent--reopenable (records)
+  "Return the RECORDS that hold a conversation, in their saved order.
+A tab that was never prompted or loaded has nothing to reopen."
+  (seq-filter (lambda (record) (alist-get 'used record)) records))
 
 (defun weft-agent--buffers ()
   (sort (seq-filter (lambda (buffer)
@@ -386,7 +390,8 @@ Prompting it again makes it eligible."
   (with-current-buffer buffer
     (when weft-agent--target
       (weft-agent--forget weft-agent--target (weft-agent--sync-session))
-      (setq weft-agent--used nil)
+      (setq weft-agent--used nil
+            weft-agent--dismissed t)
       (weft-agent--save-safely))))
 
 (defun weft-agent--record (buffer)
@@ -557,15 +562,15 @@ NO-FOCUS starts the tab without displaying it."
       (weft-agent-start target (cdr (assoc selected choices)) directory))))
 
 (defun weft-agent-restore ()
-  "Reopen recently used hosted tabs without submitting prompts.
-`weft-agent-restore-limit' bounds how many; an unavailable session among them
-stays in the saved list for a later retry."
+  "Reopen every hosted tab that was open, without submitting prompts.
+Closed, cleared and dismissed tabs are not in the saved list.  An unavailable
+session stays there for a later retry."
   (interactive)
   (weft-agent--read)
-  (let ((recent (weft-agent--recent weft-agent--records)))
-    (unless (equal recent weft-agent--records)
-      (weft-agent--write-records recent)
-      (setq weft-agent--records recent)))
+  (let ((open (weft-agent--reopenable weft-agent--records)))
+    (unless (equal open weft-agent--records)
+      (weft-agent--write-records open)
+      (setq weft-agent--records open)))
   (let ((records (copy-tree weft-agent--records)))
     (save-window-excursion
       (dolist (record records)
@@ -644,6 +649,8 @@ stays in the saved list for a later retry."
         ;; Stays out of the panel until it takes over the original tab.
         (setq-local term-panel-group nil)
         (setq weft-agent--origin old-buffer)
+        (setq weft-agent--dismissed
+              (buffer-local-value 'weft-agent--dismissed old-buffer))
         (setq weft-agent--retry-count
               (buffer-local-value 'weft-agent--retry-count old-buffer)))
       (setq weft-agent--replacement buffer)
