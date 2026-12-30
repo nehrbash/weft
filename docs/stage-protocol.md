@@ -47,10 +47,11 @@ Request `{"id":…, "method":…, "params":{…}}`. Reply
 | `route` | `generation epoch op:add\|remove route [from to]` | `connect` / `disconnect` |
 | `control` | `generation op:take\|release\|lock\|unlock`, `epoch` (release only, required) | `take-control` / `release EPOCH` / `lock` / `unlock` |
 | `answer` | `generation id answer` | `answer` |
+| `remove` | `generation zone` | `remove` (any participant's zone) |
 | `decide` | `generation id expected decision` | owner `decide-generation` (exact-content effect approval) |
 | `renderer-report` | `generation zone revision state status summary errors inspection?` | `render-report VIEWER ZONE REV STATE STATUS SUMMARY ERRORS [ARTIFACT]` |
 
-Mutating methods are `act layout route control answer decide renderer-report`.
+Mutating methods are `act layout route control answer decide remove renderer-report`.
 Results: `snapshot`/`wait` return the snapshot object; others return
 `{value, revision, epoch}`, where `revision` is the raw stage revision and
 `epoch` the driver epoch after the operation. Domain refusals keep the domain's
@@ -77,6 +78,7 @@ records have `verified:false`. Durable identities and retirement take precedence
 when the same ID appears in both sources.
 
 Agent participants carry `presence`: `working`, `idle`, `offline`, or `unknown`.
+Those with a hosted session carry its `title`.
 The host matches broker owner and participant identity. Active sessions take
 precedence over idle sessions; retained or absent durable identities are offline.
 Live-only identities disappear after a successful inventory marks them retained
@@ -153,7 +155,7 @@ current snapshot references, and refetch after reconnecting.
 
 ## Fencing
 
-Every mutation (`act layout route control answer renderer-report`) runs on the
+Every mutation (`act layout route control answer remove renderer-report`) runs on the
 host as owner op `stage-expect GENERATION OP ARGS`: the host compares
 GENERATION with the stage's current generation inside the same dispatch and
 answers `stale-generation` on mismatch. A host restart after the viewer's
@@ -164,6 +166,23 @@ snapshot. Any `stale-*` error clears the baseline, so a retry fails until the
 viewer re-snapshots: stale actions are never replayed. The domain additionally
 checks zone revisions and the driver epoch. `decide` uses the existing
 `decide-generation` owner op with the snapshot's `workspace` generation.
+
+## Evaluations
+
+| Method | Params |
+|---|---|
+| `evaluate` | `code scope:workspace\|trusted` |
+| `evaluations` | `cursor?` |
+
+`evaluate` returns `{tag}` at once and runs the code on its own thread, for at most
+50 seconds, so a slow evaluation never holds up the bridge. In the isolated
+workspace it runs as the `owner` participant with owner stage authority; `trusted`
+runs in the unsandboxed workspace. `evaluations` returns
+`{cursor, entries}` oldest first, or `{unchanged:true, cursor}` when `cursor` still
+matches. Entries are
+`{id, at, who, code, tag, scope, status:queued|running|ok|error, value, output, ms, times}`.
+The workspace's log keeps its last 100 evaluations in memory, by every participant, and
+counts an identical repeat in `times`. Trusted evaluations by agents are not listed.
 
 ## Driving lease
 

@@ -147,6 +147,9 @@
   (serve-stage-bridge #:call (owner-stage-call (if (file-exists? (console-socket)) (console-socket) (isolated-socket))
                                                (owner-token-file))
                       #:sessions broker-sessions
+                      #:evaluators (and (file-exists? (console-socket))
+                                        (owner-evaluators (isolated-socket) (console-socket) (owner-token-file)
+                                                          (default-socket-path)))
                       #:conversations
                       (make-conversation-client
                         (lambda (request)

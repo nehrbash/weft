@@ -7,18 +7,22 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 regex)
   #:use-module (ice-9 match)
+  #:use-module (ice-9 threads)
   #:use-module (json)
   #:use-module (srfi srfi-1)
-  #:export (serve-stage-bridge owner-stage-call owner-envelope stage-connect stage-protocol
+  #:export (serve-stage-bridge owner-stage-call owner-evaluators owner-envelope stage-connect stage-protocol
             stage-methods max-stage-frame))
 
 (define stage-protocol "weft-stage/1")
 (define max-stage-frame 1048576)
 (define max-wait-seconds 6)
 
-(define mutating '("act" "layout" "route" "control" "decide" "answer" "renderer-report"))
+(define mutating '("act" "layout" "route" "control" "decide" "answer" "remove" "renderer-report"))
 (define observing '("snapshot" "wait" "look" "image"))
 (define stage-methods (append '("hello") observing mutating))
+(define evaluation-methods '("evaluate" "evaluations"))
+(define evaluation-seconds 50)
+(define max-running-evaluations 8)
 (define conversation-methods
   '("conversation-open" "conversation-poll" "conversation-prompt" "conversation-cancel"
     "conversation-permission" "conversation-close"))
@@ -120,6 +124,7 @@ Paths and unknown fields are refused so a report can never make the host read a 
            (cons op (required params "epoch"))
            (list op))))
     ((equal? method "answer") (cons "answer" (required params "id" "answer")))
+    ((equal? method "remove") (cons "remove" (required params "zone")))
     ((equal? method "decide")
      (match (required params "generation" "id" "expected" "decision")
        ((generation id expected decision)
@@ -197,7 +202,23 @@ checks the stage generation inside the dispatch (`stage-expect`) and answers `st
               ("epoch" . ,(or (assoc-ref value "epoch") 'null)))))
       (failure (or (assoc-ref value "code") "domain-error") (or (assoc-ref value "message") "refused"))))
 
+(define (owner-evaluators socket console token-file trusted-socket)
+  "Return ((run . RUN) (log . LOG)) for the console's REPL.
+RUN is (SCOPE CODE TAG CONNECTION) -> reply, blocking until the evaluation ends; LOG is
+(REVISION CONNECTION) -> the workspace's evaluation log since REVISION."
+  (define (token) (call-with-input-file token-file read-line))
+  `((run . ,(lambda (scope code tag connection)
+              (if (equal? scope "trusted")
+                  (remote-evaluate trusted-socket code #:seconds evaluation-seconds)
+                  (remote-evaluate socket
+                    (owner-envelope (token) 'evaluate (list code evaluation-seconds tag) connection)))))
+    (log . ,(lambda (revision connection)
+              (let ((reply (remote-evaluate console (owner-envelope (token) 'evaluations (list revision) connection))))
+                (unless (eq? 'ok (assq-ref reply 'status)) (domain-failure (assq-ref reply 'value)))
+                (json-string->scm (assq-ref reply 'value)))))))
+
 (define* (serve-stage-bridge #:key call (sessions (lambda () '())) conversations
+                             evaluators
                              (input (current-input-port)) (output (current-output-port))
                              (sync-seconds 30) (clock current-time) (pause (lambda () (usleep 100000))))
   "Serve owner stage RPCs as JSON lines: one reply per request, no replays.
@@ -208,7 +229,11 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
         ;; The lease this connection last obtained, kept apart from the baseline so a
         ;; stale reply cannot forget a lease that release-on-exit must still hand back.
         (held #f)
-        (methods (append stage-methods (if conversations conversation-methods '()))))
+        ;; The console's own evaluations, oldest first: trusted ones, which no log outside this
+        ;; connection records, and workspace ones until the workspace's log shows them.
+        (own '()) (own-revision 0) (own-lock (make-mutex)) (log-seen '#()) (log-revision -1)
+        (methods (append stage-methods (if conversations conversation-methods '())
+                         (if evaluators evaluation-methods '()))))
     (define (reply id value)
       (let* ((text (scm->json-string (cons (cons "id" id) value) #:unicode #t))
              (frame (if (< (utf8-length text) max-stage-frame)
@@ -223,6 +248,61 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
         (display frame output)
         (newline output) (force-output output)))
     (define (domain op . args) (call op args connection))
+    (define (own-update! tag fields)
+      (with-mutex own-lock
+        (set! own-revision (+ own-revision 1))
+        (set! own (map (lambda (entry)
+                         (if (equal? tag (assoc-ref entry "tag"))
+                             (append fields (remove (lambda (field) (assoc (car field) fields)) entry))
+                             entry))
+                       own))))
+    (define (evaluate! params)
+      (match (required params "code" "scope")
+        ((code scope)
+         (unless (and (string? code) (<= 1 (string-length code) 131072))
+           (failure "bad-args" "code must be 1..131072 characters"))
+         (unless (member scope '("workspace" "trusted"))
+           (failure "bad-args" "scope must be workspace or trusted"))
+         (let ((tag (with-mutex own-lock
+                      (when (>= (count (lambda (e) (equal? "queued" (assoc-ref e "status"))) own) max-running-evaluations)
+                        (failure "busy" "Too many evaluations are still running"))
+                      (set! own-revision (+ own-revision 1))
+                      (let ((tag (format #f "~a#~a" connection own-revision)))
+                        (set! own
+                          (append (if (>= (length own) 100) (cdr own) own)
+                                  (list `(("id" . ,own-revision) ("at" . ,(current-time)) ("who" . "owner") ("code" . ,code)
+                                          ("tag" . ,tag) ("scope" . ,scope) ("status" . "queued") ("value" . "")
+                                          ("output" . "") ("ms" . 0) ("times" . 1)))))
+                        tag)))
+               (started (get-internal-real-time)))
+           (call-with-new-thread
+             (lambda ()
+               (let ((reply (catch #t
+                              (lambda () ((assq-ref evaluators 'run) scope code tag connection))
+                              (lambda args `((status . error) (value . ,(object->string args)) (output . ""))))))
+                 (own-update! tag
+                   `(("status" . ,(symbol->string (assq-ref reply 'status)))
+                     ("value" . ,(clip (or (assq-ref reply 'value) "")))
+                     ("output" . ,(clip (or (assq-ref reply 'output) "")))
+                     ("ms" . ,(quotient (* 1000 (- (get-internal-real-time) started)) internal-time-units-per-second)))))))
+           `(("tag" . ,tag))))))
+    (define (clip text) (if (> (string-length text) 4000) (string-append (substring text 0 4000) "…") text))
+    (define (evaluations params)
+      "The workspace log merged with this console's own evaluations, oldest first."
+      (let ((fresh ((assq-ref evaluators 'log) log-revision connection)))
+        (when (vector? (assoc-ref fresh "entries")) (set! log-seen (assoc-ref fresh "entries")))
+        (set! log-revision (assoc-ref fresh "revision"))
+        (with-mutex own-lock
+          (let ((cursor (format #f "~a.~a" log-revision own-revision)))
+            (if (equal? cursor (assoc-ref params "cursor"))
+                `(("unchanged" . #t) ("cursor" . ,cursor))
+                (let* ((logged (map (lambda (entry) (acons "scope" "workspace" entry)) (vector->list log-seen)))
+                       (tags (map (lambda (entry) (assoc-ref entry "tag")) logged))
+                       (mine (remove (lambda (entry) (member (assoc-ref entry "tag") tags)) own)))
+                  `(("cursor" . ,cursor)
+                    ("entries" . ,(list->vector
+                                    (stable-sort (append logged mine)
+                                                 (lambda (a b) (< (assoc-ref a "at") (assoc-ref b "at")))))))))))))
     (define (sync!)
       (when (or (not last-sync) (>= (- (clock) last-sync) sync-seconds))
         (set! last-sync (clock))
@@ -270,6 +350,8 @@ CALL is (OP ARGS CONNECTION) -> dispatch alist; SESSIONS lists broker-verified h
     (define (dispatch method params)
       (cond
         ((member method conversation-methods) (conversation method params))
+        ((equal? method "evaluate") (evaluate! params))
+        ((equal? method "evaluations") (evaluations params))
         ((equal? method "hello")
          (sync!)
          `(("protocol" . ,stage-protocol) ("connection" . ,connection) ("channel" . "owner")

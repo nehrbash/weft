@@ -1,5 +1,5 @@
 (use-modules (weft isolated) (weft daemon) (weft state)
-             (srfi srfi-64) (ice-9 rdelim))
+             (json) (srfi srfi-64) (ice-9 rdelim))
 (test-begin "isolated")
 (define runner (test-runner-current))
 (define directory (mkdtemp "/tmp/weft-workspace-test-XXXXXX"))
@@ -57,6 +57,18 @@
             (value "(saved-cas! 'stock 20 8)")
             (value "(saved-ref 'stock)")))
     (test-equal "shared live definitions" 9 (begin (evaluate "(define x 9)") (value "x")))
+    (let ((reply (owner 'evaluate "(stage-publish! 'mine 'text \"hi\") (whoami)" 30 "t1")))
+      (test-equal "the owner console evaluates as the owner" '(ok "owner")
+        (list (assq-ref reply 'status)
+              (assq-ref (call-with-input-string (assq-ref reply 'value) read) 'participant))))
+    (test-equal "the owner's code can remove any zone" 'ok
+      (assq-ref (owner 'evaluate "(stage-remove! 'mine)" 30 "t2") 'status))
+    (let* ((log (json-string->scm (assq-ref (owner 'evaluations -1) 'value)))
+           (last (car (reverse (vector->list (assoc-ref log "entries"))))))
+      (test-equal "the evaluation log names who ran what" '("owner" "t2" "ok" "(stage-remove! 'mine)")
+        (map (lambda (key) (assoc-ref last key)) '("who" "tag" "status" "code")))
+      (test-assert "an unchanged log is not resent"
+        (assoc-ref (json-string->scm (assq-ref (owner 'evaluations (assoc-ref log "revision")) 'value)) "unchanged")))
     (test-equal "workspace formatting avoids string assembly boilerplate" "5/5"
       (value "(format #f \"~a/~a\" 5 5)"))
     (test-equal "workspace formatting output stays captured" "5/5"

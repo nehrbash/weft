@@ -1,5 +1,5 @@
 (use-modules (rnrs bytevectors) (weft console) (weft conversation) (weft daemon) (weft transport) (ice-9 rdelim) (ice-9 ftw)
-             (json) (srfi srfi-1) (srfi srfi-64))
+             (json) (ice-9 threads) (srfi srfi-1) (srfi srfi-64))
 
 (test-begin "console")
 (define root (dirname (dirname (canonicalize-path (current-filename)))))
@@ -85,6 +85,33 @@
   (test-equal "stale error clears the baseline; the retry is not replayed" "baseline-required"
     (code (caddr replies)))
   (test-equal "no action reached the domain" 0 ((domain 'count) "input")))
+
+;; The REPL merges its own evaluations with the workspace log, which wins once it shows a tag.
+(let* ((logged '()) (revision 0)
+       (evaluators
+         `((run . ,(lambda (scope code tag connection)
+                     (when (equal? scope "workspace")
+                       (set! revision (+ revision 1))
+                       (set! logged (append logged (list `(("at" . 1) ("who" . "owner") ("code" . ,code) ("tag" . ,tag) ("status" . "ok"))))))
+                     '((status . ok) (value . "3") (output . ""))))
+           (log . ,(lambda (since connection)
+                     `(("revision" . ,revision) ("entries" . ,(list->vector logged)))))))
+       (in (pipe)) (out (pipe))
+       (ask (lambda (request)
+              (display request (cdr in)) (newline (cdr in)) (force-output (cdr in))
+              (json-string->scm (read-line (car out))))))
+  (call-with-new-thread
+    (lambda () (serve-stage-bridge #:call ((make-domain) 'call) #:input (car in) #:output (cdr out) #:evaluators evaluators)))
+  (test-equal "an unknown scope is refused" "bad-args"
+    (code (ask (frame 1 "evaluate" '("code" . "1") '("scope" . "root")))))
+  (for-each (lambda (scope) (ask (frame 2 "evaluate" '("code" . "(+ 1 2)") (cons "scope" scope)))) '("workspace" "trusted"))
+  (let wait ((left 200))
+    (let ((entries (vector->list (assoc-ref (assoc-ref (ask (frame 3 "evaluations")) "result") "entries"))))
+      (if (and (positive? left) (not (every (lambda (e) (equal? "ok" (assoc-ref e "status"))) entries)))
+          (begin (usleep 10000) (wait (- left 1)))
+          (test-equal "each evaluation is listed once" '("trusted" "workspace")
+            (sort (map (lambda (e) (assoc-ref e "scope")) entries) string<?)))))
+  (close-port (cdr in)))
 
 (let* ((domain (make-domain))
        (replies (session (list (frame 1 "snapshot")
