@@ -77,6 +77,14 @@
     (press! "votes" (first (keys "votes")))
     (test-assert "and what was shown still works" (shows? "votes" "Votes: 4" "tea"))
 
+    (test-assert "Hearth's controls work here"
+      (ok? (run '(view-show! 'speed '((define-component (speed)
+                                        (with-state ((n 3))
+                                          (form (form-stepper "Speed" n (lambda (to) (set! n to) #t))))))
+                             '(speed)))))
+    (press! "speed" (last (keys "speed")))
+    (test-assert "and keep their state" (wait-for "a step" (lambda () (member "4" (texts "speed")))))
+
     (test-assert "nobody else can change it"
       (refused? (run `(view-show! 'votes ',definitions '(votes '("mine"))) #:as "bob") "belongs to another"))
     (test-assert "or press it for the owner"

@@ -34,7 +34,8 @@ before; when anything fails, that stays as it was."
          ;; Always a new module, so that nothing works only because of an earlier version of itself.
          (module (make-module)))
     (set-module-name! module (list 'weft-views name))
-    (for-each (lambda (used) (module-use! module (resolve-interface used))) '((hearth pure) (hearth view)))
+    (for-each (lambda (used) (module-use! module (resolve-interface used)))
+              '((hearth pure) (hearth view) (hearth components)))
     (module-define-submodule! parent name module)
     (catch #t
       (lambda ()
