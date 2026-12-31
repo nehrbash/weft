@@ -401,6 +401,47 @@
                   "image"))))
 
 (define document-limit 65536)
+(define view-node-limit 600)
+
+(define (view-node-ref root key)
+  (let find ((node root))
+    (if (equal? key (assoc-ref node "key"))
+        node
+        (any find (vector->list (or (assoc-ref node "children") #()))))))
+
+(define (view-pressable? zone key)
+  (let ((node (view-node-ref (assoc-ref (assq-ref zone 'data) "root") key)))
+    (and node (eq? #t (assoc-ref (assoc-ref node "options") "press")))))
+
+(define (normalize-view data)
+  "DATA with only the known fields of each node. The viewer checks what the options mean."
+  (define count 0)
+  (define (option-value value)
+    (if (vector? value)
+        (if (= 4 (vector-length value))
+            (list->vector (map (lambda (v) (scalar v "view option")) (vector->list value)))
+            (fail 'invalid-data "a view option vector must have 4 numbers"))
+        (scalar value "view option")))
+  (define (node value depth)
+    (set! count (+ count 1))
+    (when (> count view-node-limit) (fail 'invalid-data "a view has at most ~a nodes" view-node-limit))
+    (when (> depth 48) (fail 'invalid-data "a view is at most 48 levels deep"))
+    (unless (and (list? value) (every pair? value)) (fail 'invalid-data "a view node must be an object"))
+    (let ((type (key-ref value 'type #f)) (key (key-ref value 'key #f)) (options (key-ref value 'options '())))
+      (unless (member type '("row" "column" "scroll" "box" "text")) (fail 'invalid-data "unknown view node type ~s" type))
+      (unless (and (string? key) (<= 1 (string-length key) 4096)) (fail 'invalid-data "a view node needs a key"))
+      (unless (and (list? options) (every pair? options) (<= (length options) 32)) (fail 'invalid-data "view options must be an object"))
+      `(("type" . ,type) ("key" . ,key)
+        ("options" . ,(map (lambda (o) (cons (->name (car o) "view option") (option-value (cdr o)))) options))
+        ,(if (equal? type "text")
+             (let ((text (key-ref value 'text #f)))
+               (unless (string? text) (fail 'invalid-data "a text node needs its text"))
+               (cons "text" (scalar text "view text")))
+             (cons "children" (list->vector (map (lambda (child) (node child (+ depth 1)))
+                                                 (->items (key-ref value 'children #()) "view children"))))))))
+  (unless (and (list? data) (every pair? data)) (fail 'invalid-data "a view must be {root: node}"))
+  (check-size `(("root" . ,(node (key-ref data 'root #f) 0))) "view"))
+
 (define document-budget 262144)
 
 (define (document-size source) (bytevector-length (string->utf8 source)))
@@ -455,6 +496,9 @@
                  '() normalize-document)
       (supported 'metric "One number or string. A value arriving on port value replaces it."
                  "number | string" '(("value" "in" "number")) normalize-metric)
+      (supported 'view "An interactive panel made of components; show one with view-show!, which keeps its state and runs its actions. Pressing a node emits its key on press; the string an action is or returns is emitted on action."
+                 "{root: {type: row|column|scroll|box|text, key, options, children|text}} as view-show! publishes it; at most 600 nodes"
+                 '(("press" "out" "string") ("action" "out" "string")) normalize-view)
       (supported 'stats "Up to 16 labelled values."
                  "{items: [{label, value, unit?}]}" '()
                  (records-normalizer "items" `(("label" #t ,(text-limit 128)) ("value" #t ,scalar-value) ("unit" #f ,(text-limit 32))) 16 "stats"))
@@ -678,6 +722,10 @@
          (unless (and (string? value)
                       (find (lambda (b) (equal? value (assoc-ref b "id"))) (vector->list (assoc-ref (assq-ref zone 'data) "buttons"))))
            (fail 'invalid-port "controls zone has no button ~s" value))
+         value)
+        ((and (eq? 'view (zone-kind zone)) (equal? port "press"))
+         (unless (and (string? value) (view-pressable? zone value))
+           (fail 'invalid-port "view zone has nothing to press at ~s" value))
          value)
         ((and (equal? type "string") (eq? 'graph (zone-kind zone)) (equal? port "selection"))
          (unless (string? value) (fail 'invalid-port "graph selection must be a node id string"))

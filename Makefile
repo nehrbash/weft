@@ -1,4 +1,6 @@
 .PHONY: build check check-agent-emacs
+# The view language comes from Hearth: installed on Guile's load path, or this checkout.
+HEARTH_SCHEME ?= $(HOME)/src/hearth/scheme
 # Resolve profile symlinks so linker RUNPATHs remain valid inside Bubblewrap.
 export RUSTFLAGS := $(RUSTFLAGS) -C linker=$(shell readlink -f "$(shell command -v $(CC))")
 
@@ -34,6 +36,7 @@ check: build
 	guile --no-auto-compile -L modules tests/stage-runtime.scm
 	guile --no-auto-compile -L modules tests/guide.scm
 	guile --no-auto-compile -L modules tests/stage-isolated.scm
+	guile --no-auto-compile -L modules -L $(HEARTH_SCHEME) tests/views.scm
 	guile --no-auto-compile -L modules tests/stage-integration.scm
 	guile --no-auto-compile -L modules tests/effect-outcomes.scm
 	guile --no-auto-compile -L modules tests/effect-integration.scm

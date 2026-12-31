@@ -26,17 +26,21 @@
 
 (define (worker-argv directory)
   (let* ((source (dirname (dirname (search-path %load-path "weft/runtime.scm"))))
+         ;; Installed, the view language is in the store; from a Hearth checkout it needs a mount.
+         (language (and=> (search-path %load-path "hearth/view.scm") (lambda (file) (dirname (dirname (canonicalize-path file))))))
+         (checkout (and language (not (string-prefix? "/gnu/store/" language)) language))
          (guile (readlink "/proc/self/exe")))
     (append (list (or (getenv "WEFT_BWRAP") "bwrap")
                   "--unshare-all" "--die-with-parent" "--new-session"
                   "--ro-bind" "/gnu/store" "/gnu/store"
-                  "--ro-bind" source "/weft"
-                  "--ro-bind" (canonicalize-path (transport-program)) "/weft-transport"
+                  "--ro-bind" source "/weft")
+            (if checkout (list "--ro-bind" checkout "/view-language") '())
+            (list "--ro-bind" (canonicalize-path (transport-program)) "/weft-transport"
                   "--bind" directory "/run/weft"
                   "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp"
                   "--chdir" "/tmp" "--clearenv"
                   "--setenv" "GUILE_LOAD_PATH"
-                  (string-join (cons "/weft" (store-paths %load-path)) ":")
+                  (string-join `("/weft" ,@(if checkout '("/view-language") '()) ,@(store-paths %load-path)) ":")
                   "--setenv" "WEFT_TRANSPORT" "/weft-transport"
                   "--setenv" "GUILE_EXTENSIONS_PATH"
                   (string-join (store-paths
@@ -456,6 +460,47 @@
       `((generation . ,generation) (status . ok) (value . ,(scm->json-string value))
         (output . "") (truncated . #f)))
     (define background '())
+    ;; Presses in view zones, oldest first. Their actions run in the worker, so they take turns with
+    ;; evaluations through the public socket, and the console that reported one does not wait.
+    (define press-lock (make-mutex))
+    (define presses '())
+    (define pressing? #f)
+    (define (send-presses!)
+      (let ((next (with-mutex press-lock
+                    (if (or stopping? (null? presses))
+                        (begin (set! pressing? #f) #f)
+                        (let ((press (car presses))) (set! presses (cdr presses)) press)))))
+        (when next
+          (false-if-exception (apply owner-request socket token 'press-view next))
+          (send-presses!))))
+    (define (queue-press! zone key)
+      (when (with-mutex press-lock
+              (set! presses (append presses (list (list zone key))))
+              (and (not pressing?) (begin (set! pressing? #t) #t)))
+        (let ((thread (call-with-new-thread send-presses!)))
+          (with-mutex state-lock
+            (set! background (cons thread (remove thread-exited? background)))))))
+    (define (stage-zone id)
+      (find (lambda (z) (equal? id (assoc-ref z "id"))) (vector->list (assoc-ref (stage-store-snapshot stage) "zones"))))
+    (define (after-input! op arguments reply)
+      "Pass an accepted press in a view zone on to the components that drew it."
+      (match (cons op arguments)
+        (('input _ zone _ "press" key)
+         (when (and (assoc-ref reply "ok") (equal? "view" (assoc-ref (stage-zone zone) "kind")))
+           (queue-press! zone key)))
+        (_ #f))
+      reply)
+    (define (press-view! zone key)
+      (let* ((author (assoc-ref (or (stage-zone zone) (error "Unknown zone" zone)) "participant"))
+             (code (object->string `(view-press! ,zone ,key)))
+             (reply (evaluate-unlogged code 10
+                      (lambda ()
+                        `((verified . #t) (participant . ,author) (session . #f) (credential-id . #f) (provider . #f)
+                          (reason . "a press by the owner")))
+                      #f)))
+        ;; Only failures: a log line for each click would push out what people ran.
+        (unless (eq? 'ok (assq-ref reply 'status)) (log-finish! (log-start! author code #f) reply 0))
+        reply))
     (define (run-effect! id type payload)
       (let ((outcome (catch #t
                        (lambda () (cons 'completed (copy-data (execute type payload))))
@@ -569,6 +614,10 @@
               (((? string? source) (? real? seconds) (? string? tag))
                (evaluate-source source seconds (lambda () owner-identity) #f tag))
               (_ (error "Expected source, seconds and a tag"))))
+           ((press-view)
+            (match arguments
+              (((? string? zone) (? string? key)) (press-view! zone key))
+              (_ (error "Expected a zone and a key"))))
            ((evaluations)
             (match arguments
               (((? integer? revision)) (json-result (evaluations-since revision)))
@@ -576,12 +625,12 @@
            ((stage)
             (match arguments
               (((? symbol? op) . rest)
-               (json-result (retiring op (lambda () (apply stage-store-dispatch! stage driver op rest)))))
+               (json-result (after-input! op rest (retiring op (lambda () (apply stage-store-dispatch! stage driver op rest))))))
               (_ (error "Expected a stage operation"))))
            ((stage-expect)
             (match arguments
               (((? string? expected) (? symbol? op) . rest)
-               (json-result (retiring op (lambda () (apply stage-store-dispatch-expect! stage expected driver op rest)))))
+               (json-result (after-input! op rest (retiring op (lambda () (apply stage-store-dispatch-expect! stage expected driver op rest))))))
               (_ (error "Expected a stage generation and operation"))))
            ((stage-look)
             (match arguments

@@ -122,6 +122,11 @@
     (stage-snapshot "(stage-snapshot)" "Read the whole stage: zones, routes, layout, control and decisions.")
     (stage-unfollow! "(stage-unfollow! ID)" "Stop republishing zone ID from its saved value; only its binder or the owner may.")
     (tool-call "(tool-call NAME ARGUMENTS)" "Invoke tool NAME as MCP would.")
+    (view-press! "(view-press! ID KEY)"
+     "Press the node at KEY of view zone ID as the owner's click would, to try it out. Returns the string the action is or returns, else #f. Keys are in (stage-look ID).")
+    (view-show! "(view-show! ID '(DEFINITION ...) 'EXPRESSION #:key access)"
+     "Show an interactive panel in view zone ID, drawn by EXPRESSION with the components in DEFINITIONS, and keep its state when shown again. See (workspace-help 'views).")
+    (view-update! "(view-update! ID 'EXPRESSION)" "Draw view zone ID again from EXPRESSION, such as new data, with the components it has.")
     (tool-define! "(tool-define! NAME DESCRIPTION PROCEDURE #:key properties required)"
      "Expose PROCEDURE as a typed MCP tool beside evaluate.")
     (tool-list "(tool-list)" "List defined tools.")

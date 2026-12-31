@@ -141,6 +141,25 @@ most 65536 bytes, with 262144 bytes for all documents on the stage. The viewer
 typesets it and scrolls it inside the zone. Clicking a web or mail link opens it
 for the owner; any other target is refused with a notice.
 
+## Views
+
+A `view` zone's data is `{root: node}`: a panel drawn by components that live in
+the isolated worker. A node is `{type, key, options, children}`, or `text` in
+place of `children`; `type` is `row`, `column`, `scroll`, `box` or `text`, and
+options name theme colours rather than give them. The host checks the shape and
+limits (600 nodes, 48 levels); the viewer checks what the options mean and
+refuses anything Hearth's own components could not have drawn.
+
+A node with `press: true` can be pressed: `act` with port `press` and the node's
+key. The host answers when the input is accepted, then queues the press to the
+worker, which runs the action as the zone's author and publishes the new tree,
+so the result arrives as a later revision. The string an action is or returns
+is emitted on port `action`. Actions never leave the worker, and none can be
+more than its author could do. A press that fails appears in the evaluation log.
+
+`view-show!` saves the definitions as `%view:ID`. After a worker restart the
+first press or update draws the view again from them, with fresh state.
+
 ## Images
 
 An `image` zone's snapshot data is metadata only: `{alt, width, height, bytes,
